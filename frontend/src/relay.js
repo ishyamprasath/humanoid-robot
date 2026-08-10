@@ -6,6 +6,17 @@ export class RelayClient {
     }
 
     connect() {
+        // Idempotent. On the combined /robot page BOTH main.js and
+        // simulation.js call connect() on the same singleton; without this
+        // guard the second call replaced this.socket and orphaned the first,
+        // leaving two live sockets that shared one handler map — so every
+        // broadcast from the server was handled twice.
+        if (this.socket &&
+            (this.socket.readyState === WebSocket.OPEN ||
+             this.socket.readyState === WebSocket.CONNECTING)) {
+            return;
+        }
+
         const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const wsUrl = `${protocol}//${window.location.host}/relay`;
         this.socket = new WebSocket(wsUrl);
@@ -24,9 +35,7 @@ export class RelayClient {
         this.socket.onmessage = (event) => {
             try {
                 const data = JSON.parse(event.data);
-                if (data.type && this.handlers.has(data.type)) {
-                    this.handlers.get(data.type).forEach(cb => cb(data.payload));
-                }
+                if (data.type) this.#dispatch(data.type, data.payload);
             } catch (e) {
                 console.error('[Relay] Failed to parse message', e);
             }
@@ -41,6 +50,24 @@ export class RelayClient {
     publish(type, payload) {
         if (this.socket && this.socket.readyState === WebSocket.OPEN) {
             this.socket.send(JSON.stringify({ type, payload }));
+        }
+        // Also deliver to handlers in THIS page. The server only fans a message
+        // out to other clients, so without local loopback a page that hosts both
+        // the brain and the simulator (see /robot) would never see its own
+        // events — they'd go out to the network and never come back.
+        //
+        // Safe because every handler that could see its own publish is already
+        // filtered: the motion/expression handlers act only on
+        // `source === "sim"`, and the rest are published by one page and
+        // consumed by a different one.
+        this.#dispatch(type, payload);
+    }
+
+    #dispatch(type, payload) {
+        const handlers = this.handlers.get(type);
+        if (!handlers) return;
+        for (const cb of handlers) {
+            try { cb(payload); } catch (e) { console.error(`[Relay] handler for "${type}" threw`, e); }
         }
     }
 

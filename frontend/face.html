@@ -24,13 +24,22 @@
       <canvas id="robotFace"></canvas>
     </div>
 
-    <!-- VISIBLE TRANSCRIPT OVERLAY -->
-    <div id="transcript" style="display: none;"></div>
+    <!-- MOTION HUD — the motion a voice command fired. No transcript here:
+         this is the robot's FACE, and speech-recognition text splashed across
+         it (often mis-transcribed into the wrong script entirely) made it look
+         like a debug console instead of a face. The transcript lives on the
+         control dashboard, which is where an operator reads it. -->
+    <div class="gesture-hud" id="gestureHud">
+      <div class="hud-gesture" id="hudGesture"></div>
+    </div>
 
   </main>
 
   <!-- HIDDEN UTILITIES (kept in DOM to prevent breaking main.js orchestrator) -->
   <div class="hidden" style="display: none;">
+    <!-- Still written to, and mirrored to the dashboard over the relay; never
+         shown on this screen. -->
+    <div id="transcript"></div>
     <button id="powerBtn"></button>
     <span id="speakingDot"></span>
     <button id="muteBtn"></button>

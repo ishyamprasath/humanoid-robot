@@ -47,3 +47,78 @@ body.face-app {
     max-height: 100%;
     object-fit: contain;
 }
+
+/* ---------------------------------------------------------------
+   Motion HUD — overlays the face, bottom-centered. Sized for the
+   robot's 8" screen and readable across a room.
+
+   There is deliberately no transcript here: speech-recognition text
+   splashed across the robot's face made it read as a debug console,
+   and mis-transcriptions (sometimes into an entirely different
+   script) were worse than showing nothing. The transcript belongs on
+   the control dashboard, where an operator actually reads it.
+   --------------------------------------------------------------- */
+.gesture-hud {
+    position: fixed;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    padding: 0 4vw 3vh;
+    pointer-events: none;
+    z-index: 50;
+}
+
+.hud-gesture {
+    opacity: 0;
+    transform: translateY(12px);
+    transition: opacity 0.25s ease, transform 0.25s ease;
+    max-width: 90vw;
+    text-align: center;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+.hud-gesture.show {
+    opacity: 1;
+    transform: translateY(0);
+}
+
+/* The motion the tool call fired */
+.hud-gesture {
+    font-size: clamp(16px, 2.6vw, 26px);
+    font-weight: 700;
+    letter-spacing: 0.5px;
+    color: #00e5ff;
+    background: rgba(0, 188, 212, 0.12);
+    border: 1px solid rgba(0, 229, 255, 0.55);
+    border-radius: 14px;
+    padding: 10px 24px;
+    text-transform: uppercase;
+    box-shadow: 0 0 24px rgba(0, 229, 255, 0.25);
+}
+
+/* Gesture is physically running — pulse until it finishes */
+.hud-gesture.running {
+    animation: hud-pulse 1.1s ease-in-out infinite;
+}
+
+.hud-gesture.error {
+    color: #ff8a80;
+    border-color: rgba(255, 82, 82, 0.6);
+    background: rgba(255, 82, 82, 0.12);
+    box-shadow: none;
+    animation: none;
+}
+
+@keyframes hud-pulse {
+    0%, 100% { box-shadow: 0 0 18px rgba(0, 229, 255, 0.2); }
+    50%      { box-shadow: 0 0 34px rgba(0, 229, 255, 0.55); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .hud-gesture { transition: none; }
+    .hud-gesture.running { animation: none; }
+}

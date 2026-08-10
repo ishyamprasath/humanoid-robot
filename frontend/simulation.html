@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Robot · Humanoid Simulation</title>
+  <link rel="stylesheet" href="css/theme.css" />
+  <link rel="stylesheet" href="css/simulation.css" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🦿</text></svg>" />
+</head>
+<!-- A pure VIEW, like /robot: the body only, no controls. Everything that
+     drives it — motions, expressions, camera angle — comes from /control. -->
+<body class="sim-app view-only">
+
+  <div id="viewport"></div>
+
+  <header class="sim-topbar">
+    <div class="sim-brand">
+      <span class="sim-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
+             stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3v5M9 8h6l1 5-2 8h-2l-1-6-1 6H8l-2-8 1-5z" />
+        </svg>
+      </span>
+      <div>
+        <div class="t-title">Humanoid Simulation</div>
+        <div class="t-sub">driven from the control dashboard</div>
+      </div>
+    </div>
+
+    <div class="sim-status">
+      <div class="pill" id="linkChip" data-state="offline">
+        <span class="dot"></span><span id="linkLabel">Link offline</span>
+      </div>
+      <div class="pill" id="voiceChip" data-state="offline">
+        <span class="dot"></span><span id="voiceLabel">Idle</span>
+      </div>
+      <div class="pill mono" id="motionChip"><span id="motionLabel">stand</span></div>
+    </div>
+  </header>
+
+  <div class="sim-telemetry" id="telemetry">
+    <div class="tel-row"><span>position</span><b id="telPos">0.00, 0.00 m</b></div>
+    <div class="tel-row"><span>heading</span><b id="telYaw">0°</b></div>
+    <div class="tel-row"><span>expression</span><b id="telExpr">neutral</b></div>
+    <div class="tel-row"><span>fps</span><b id="telFps">—</b></div>
+  </div>
+
+  <div class="last-heard" id="lastHeard"></div>
+
+  <script type="module" src="src/simulation.js"></script>
+</body>
+</html>

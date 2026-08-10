@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Robot · Display + Simulation</title>
+  <link rel="stylesheet" href="css/theme.css" />
+  <link rel="stylesheet" href="css/simulation.css" />
+  <link rel="stylesheet" href="css/robot.css" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🤖</text></svg>" />
+</head>
+<!-- A pure VIEW. Every control lives on /control and arrives over the relay —
+     this page has no buttons at all, so it can be put on a wall or a kiosk
+     screen without anyone being able to poke the robot by walking past it. -->
+<body class="sim-app combo-app view-only">
+
+  <!-- ============ LEFT: the robot's actual display device ============ -->
+  <section class="combo-display">
+    <div class="combo-display-head">
+      <span class="t-label">Display device</span>
+      <div class="pill" id="statusPill" data-state="offline">
+        <span class="dot"></span><span id="statusText">Offline</span>
+      </div>
+    </div>
+
+    <!-- The LED face. Same renderer as the head of the 3D humanoid. -->
+    <div class="face-stage">
+      <div class="face-container" id="faceContainer">
+        <canvas id="robotFace"></canvas>
+        <div class="gesture-hud" id="gestureHud">
+          <div class="hud-gesture" id="hudGesture"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Camera (what the robot sees). Shown by the dashboard's Camera toggle. -->
+    <div class="combo-cam" id="cameraContainer">
+      <video id="cameraFeed" autoplay playsinline muted></video>
+      <canvas id="cameraOverlay" width="640" height="480"></canvas>
+      <div class="camera-idle" id="cameraIdle">camera offline</div>
+    </div>
+
+    <div class="combo-log" id="actionLog"></div>
+  </section>
+
+  <!-- ============ RIGHT: the 3D humanoid ============ -->
+  <section class="combo-sim">
+    <div id="viewport"></div>
+
+    <header class="sim-topbar">
+      <div class="sim-brand">
+        <span class="sim-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
+               stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3v5M9 8h6l1 5-2 8h-2l-1-6-1 6H8l-2-8 1-5z" />
+          </svg>
+        </span>
+        <div>
+          <div class="t-title">Humanoid Simulation</div>
+          <div class="t-sub">display + body · driven from the control dashboard</div>
+        </div>
+      </div>
+      <div class="sim-status">
+        <div class="pill" id="linkChip" data-state="offline">
+          <span class="dot"></span><span id="linkLabel">Link offline</span>
+        </div>
+        <div class="pill" id="voiceChip" data-state="offline">
+          <span class="dot"></span><span id="voiceLabel">Idle</span>
+        </div>
+        <div class="pill mono" id="motionChip"><span id="motionLabel">stand</span></div>
+      </div>
+    </header>
+
+    <div class="sim-telemetry" id="telemetry">
+      <div class="tel-row"><span>position</span><b id="telPos">0.00, 0.00 m</b></div>
+      <div class="tel-row"><span>heading</span><b id="telYaw">0°</b></div>
+      <div class="tel-row"><span>expression</span><b id="telExpr">neutral</b></div>
+      <div class="tel-row"><span>fps</span><b id="telFps">—</b></div>
+    </div>
+
+    <div class="last-heard" id="lastHeard"></div>
+  </section>
+
+  <!-- HIDDEN UTILITIES — main.js needs these to exist; never shown. -->
+  <div style="display: none;">
+    <div id="transcript"></div>
+    <span id="speakingDot"></span>
+    <button id="powerBtn"></button>
+    <button id="muteBtn"></button>
+    <button id="textSend"></button>
+    <input id="textInput" />
+    <div id="taskList"></div>
+    <canvas id="simCanvas" width="620" height="620"></canvas>
+    <span id="coordWorld"></span>
+    <span id="coordHeading"></span>
+    <span id="coordCam"></span>
+    <span id="coordWorldTarget"></span>
+    <span id="statGripper"></span>
+    <span id="statCurrentTask"></span>
+    <span id="statVisitor"></span>
+    <div id="linkPill"></div>
+    <span id="linkText"></span>
+  </div>
+
+  <!-- Order matters: main.js registers its relay handlers first, then
+       simulation.js registers the ones that consume them. Publishes loop back
+       locally (see relay.js), which is what lets one page do both. -->
+  <script type="module" src="src/main.js"></script>
+  <script type="module" src="src/simulation.js"></script>
+</body>
+</html>

@@ -1,0 +1,204 @@
+/* =====================================================================
+   Combined display + simulation page (/robot).
+   Loaded after theme.css and simulation.css; overrides only what a split
+   layout needs — the simulator's chrome is fixed to the window by default,
+   which would float it over the display pane.
+   ===================================================================== */
+
+body.combo-app {
+  display: grid;
+  grid-template-columns: minmax(300px, 27vw) 1fr;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--paper);
+}
+
+/* ─────────── left: the robot's display device ─────────── */
+.combo-display {
+  position: relative;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--surface);
+  border-right: 1px solid var(--line);
+  box-shadow: 6px 0 24px rgba(28, 25, 20, 0.04);
+}
+
+.combo-display-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+  padding: var(--s3) var(--s4);
+  border-bottom: 1px solid var(--line-faint);
+  background: var(--surface-2);
+  flex-wrap: wrap;
+}
+.cd-brand { display: flex; align-items: center; gap: var(--s2); min-width: 0; }
+.cd-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+
+/* The face is a physical LED panel, so it stays black — that is the hardware,
+   not a theme choice. It's framed like a device screen instead of bleeding to
+   the panel edges, which is what keeps it from fighting the light UI. */
+.face-stage {
+  flex: 1;
+  min-height: 0;
+  padding: var(--s4);
+  display: flex;
+}
+.face-container {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  border-radius: var(--r-lg);
+  overflow: hidden;
+  background: #060607;
+  border: 1px solid #1d1d20;
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.04),
+    0 10px 30px rgba(28, 25, 20, 0.14);
+}
+#robotFace { width: 100%; height: 100%; display: block; }
+
+/* Motion badge overlays the face panel, not the window. */
+.combo-app .gesture-hud {
+  position: absolute;
+  inset: auto 0 0 0;
+  display: flex;
+  justify-content: center;
+  padding: 0 var(--s3) var(--s3);
+  pointer-events: none;
+  z-index: 2;
+}
+.combo-app .hud-gesture {
+  opacity: 0;
+  transform: translateY(8px);
+  transition: opacity var(--t) var(--ease), transform var(--t) var(--ease);
+  font-family: var(--font);
+  font-size: clamp(10.5px, 1.1vw, 13px);
+  font-weight: 580;
+  letter-spacing: 0.02em;
+  color: #dcd9ff;
+  background: rgba(79, 70, 229, 0.22);
+  border: 1px solid rgba(143, 136, 255, 0.5);
+  border-radius: var(--r-full);
+  padding: 6px 14px;
+  backdrop-filter: blur(6px);
+  max-width: 92%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.combo-app .hud-gesture.show { opacity: 1; transform: translateY(0); }
+.combo-app .hud-gesture.error {
+  color: #ffd9d7;
+  background: rgba(211, 69, 63, 0.22);
+  border-color: rgba(242, 196, 193, 0.5);
+}
+
+/* ─────────── camera, collapsed by default ─────────── */
+.combo-cam {
+  display: none;
+  position: relative;
+  margin: 0 var(--s4) var(--s4);
+  border-radius: var(--r-md);
+  overflow: hidden;
+  background: #0c0d10;
+  border: 1px solid var(--line);
+}
+.combo-cam.show { display: block; }
+.combo-cam video {
+  width: 100%;
+  max-height: 24vh;
+  display: block;
+  object-fit: contain;
+}
+.combo-cam canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.camera-idle {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.45);
+  pointer-events: none;
+}
+
+/* ─────────── activity strip ─────────── */
+.combo-log {
+  flex: 0 0 auto;
+  max-height: 19vh;
+  overflow-y: auto;
+  padding: var(--s3) var(--s4);
+  border-top: 1px solid var(--line-faint);
+  background: var(--surface-2);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.65;
+  color: var(--ink-subtle);
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+.combo-log::-webkit-scrollbar { width: 8px; }
+.combo-log::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border-radius: var(--r-full);
+  border: 2px solid var(--surface-2);
+}
+.combo-log .line { padding: 1px 0; word-break: break-word; }
+
+/* ─────────── right: the 3D humanoid ─────────── */
+.combo-sim {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* The key override: contained, not fixed to the window. */
+.combo-app #viewport { position: absolute; inset: 0; }
+
+.combo-app .sim-topbar,
+.combo-app .sim-viewbar,
+.combo-app .sim-telemetry,
+.combo-app .sim-panel { position: absolute; }
+.combo-app .sim-topbar { top: 0; left: 0; right: 0; padding: var(--s3) var(--s4); }
+.combo-app .sim-viewbar { bottom: var(--s4); left: var(--s4); right: auto; max-width: calc(100% - 400px); }
+.combo-app .sim-telemetry { top: 68px; left: var(--s4); }
+.combo-app .sim-panel { top: 0; right: 0; bottom: 0; width: 336px; }
+
+/* ─────────── narrow / portrait: stack ─────────── */
+@media (max-width: 1160px) {
+  body.combo-app {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(230px, 36vh) 1fr;
+  }
+  .combo-display { border-right: 0; border-bottom: 1px solid var(--line); box-shadow: none; }
+  .combo-log { display: none; }
+  .combo-app .sim-panel { width: 300px; }
+  .combo-app .sim-viewbar { max-width: calc(100% - 330px); }
+}
+@media (max-width: 720px) {
+  .combo-app .sim-panel { width: 100%; }
+  .combo-app .sim-viewbar { max-width: calc(100% - 28px); }
+}
+
+/* A view-only page has no controls at all; belt-and-braces in case a
+   shared stylesheet still positions one. */
+body.view-only .sim-viewbar,
+body.view-only .sim-panel { display: none !important; }
+body.view-only .last-heard {
+  position: absolute;
+  bottom: var(--s4);
+  left: var(--s4);
+  max-width: 60%;
+  font-size: 11.5px;
+  color: var(--ink-subtle);
+  background: rgba(255,255,255,0.9);
+  border: 1px solid var(--line);
+  border-radius: var(--r-full);
+  padding: 6px 14px;
+  backdrop-filter: blur(10px);
+}

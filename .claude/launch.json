@@ -2,6 +2,15 @@
   "version": "0.0.1",
   "configurations": [
     {
+      "name": "robot",
+      "runtimeExecutable": ".venv/Scripts/python.exe",
+      "runtimeArgs": [
+        "-m", "uvicorn", "frontend.main:app",
+        "--host", "0.0.0.0", "--port", "8080"
+      ],
+      "port": 8080
+    },
+    {
       "name": "nexabot",
       "runtimeExecutable": "npm",
       "runtimeArgs": ["run", "dev", "--prefix", "frontend"],

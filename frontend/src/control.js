@@ -1,141 +1,242 @@
+// ============================================================
+// Control dashboard.
+//
+// A thin remote for the display device: it publishes intents on the relay and
+// mirrors what comes back. It holds no brain, no session and no API key — the
+// display device owns the conversation, which is why power/mute/text all
+// round-trip rather than acting locally.
+// ============================================================
+
 import { relay } from './relay.js';
+import { MOTIONS, MOTION_BY_ID, MOTION_CATEGORIES } from './motions.js';
+import { EXPRESSIONS } from './face-renderer.js';
+
+const $ = (id) => document.getElementById(id);
 
 const els = {
-    statusPill: document.getElementById('statusPill'),
-    statusText: document.getElementById('statusText'),
-    powerBtn: document.getElementById('powerBtn'),
-    muteBtn: document.getElementById('muteBtn'),
-    settingsBtn: document.getElementById('settingsBtn'),
-    modeToggleBtn: document.getElementById('modeToggleBtn'),
-    faceTranscriptBtn: document.getElementById('faceTranscriptBtn'),
-    transcript: document.getElementById('transcript'),
-    actionLog: document.getElementById('actionLog'),
-    taskList: document.getElementById('taskList'),
-    textInput: document.getElementById('textInput'),
-    textSend: document.getElementById('textSend'),
+    statusPill: $('statusPill'),
+    statusText: $('statusText'),
+    brainPill: $('brainPill'),
+    brainText: $('brainText'),
+    brainBtns: document.querySelectorAll('.brain-btn'),
     modeBtns: document.querySelectorAll('.mode-btn'),
-    // Settings modal
-    settingsModal: document.getElementById('settingsModal'),
-    closeSettingsBtn: document.getElementById('closeSettingsBtn'),
-    llmUrlInput: document.getElementById('llmUrlInput'),
-    refreshModelsBtn: document.getElementById('refreshModelsBtn'),
-    llmModelSelect: document.getElementById('llmModelSelect'),
-    saveSettingsBtn: document.getElementById('saveSettingsBtn')
+    powerBtn: $('powerBtn'),
+    muteBtn: $('muteBtn'),
+    transcript: $('transcript'),
+    actionLog: $('actionLog'),
+    taskList: $('taskList'),
+    logCount: $('logCount'),
+    taskCount: $('taskCount'),
+    textInput: $('textInput'),
+    composer: $('composer'),
+    clearConvoBtn: $('clearConvoBtn'),
+    motionLibrary: $('motionLibrary'),
+    motionSearch: $('motionSearch'),
+    stopMotionBtn: $('stopMotionBtn'),
+    nowMotion: $('nowMotion'),
+    exprRow: $('exprRow'),
+    camBtns: document.querySelectorAll('.cam-btn'),
+    followBtn: $('followBtn'),
+    gridBtn: $('gridBtn'),
+    camToggleBtn: $('camToggleBtn'),
+    recenterBtn: $('recenterBtn'),
+    remoteVideo: $('remoteVideo'),
+    camFrame: document.querySelector('.cam-frame'),
+    modeNote: $('modeNote'),
 };
 
 let isPowerOn = false;
 let isMuted = false;
 
-// UI Setup
-els.modeBtns.forEach(btn => {
+/** Replace a container's contents, dropping any .empty placeholder. */
+function clearEmpty(el) {
+    const ph = el.querySelector('.empty');
+    if (ph) ph.remove();
+}
+
+/** Keep a scroll container pinned to the bottom only if it already was. */
+function appendPinned(el, node, max = 400) {
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+    clearEmpty(el);
+    el.appendChild(node);
+    while (el.children.length > max) el.removeChild(el.firstChild);
+    if (atBottom) el.scrollTop = el.scrollHeight;
+}
+
+// ---------------- Face display mode ----------------
+els.modeBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
-        els.modeBtns.forEach(b => b.classList.remove('active'));
+        els.modeBtns.forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
         relay.publish('display_mode', { mode: btn.dataset.mode });
     });
 });
 
-let currentLlmMode = 'auto'; // auto | gemini_live | ultravox | local
-if (els.modeToggleBtn) {
-    els.modeToggleBtn.addEventListener('click', () => {
-        if (currentLlmMode === 'auto') {
-            currentLlmMode = 'gemini_live';
-            els.modeToggleBtn.textContent = 'Mode: Gemini';
-        } else if (currentLlmMode === 'gemini_live') {
-            currentLlmMode = 'ultravox';
-            els.modeToggleBtn.textContent = 'Mode: Ultravox';
-        } else if (currentLlmMode === 'ultravox') {
-            currentLlmMode = 'local';
-            els.modeToggleBtn.textContent = 'Mode: Local';
-        } else {
-            currentLlmMode = 'auto';
-            els.modeToggleBtn.textContent = 'Mode: Auto';
+// ---------------- Motion library ----------------
+// The complete catalogue lives here, because this is the single control surface:
+// /robot and /sim are pure views with no buttons at all.
+const motionTiles = new Map();
+for (const cat of MOTION_CATEGORIES) {
+    const inCat = MOTIONS.filter((m) => m.cat === cat.id);
+    if (!inCat.length) continue;
+
+    const label = document.createElement('div');
+    label.className = 'cat-label';
+    label.dataset.cat = cat.id;
+    label.textContent = cat.label;
+    els.motionLibrary.appendChild(label);
+
+    const grid = document.createElement('div');
+    grid.className = 'motion-grid';
+    grid.dataset.cat = cat.id;
+    for (const m of inCat) {
+        const b = document.createElement('button');
+        b.className = 'm-tile';
+        b.type = 'button';
+        b.dataset.motion = m.id;
+        b.title = m.desc;
+        b.innerHTML = '<span class="em"></span><span class="tx"></span>';
+        b.querySelector('.em').textContent = m.emoji;
+        b.querySelector('.tx').textContent = m.label;
+        if (m.loop) {
+            const l = document.createElement('span');
+            l.className = 'loopmark';
+            l.textContent = '∞';
+            b.appendChild(l);
         }
-        relay.publish('llm_mode', { mode: currentLlmMode });
-    });
+        b.addEventListener('click', () => relay.publish('test_motion', { motion: m.id }));
+        grid.appendChild(b);
+        motionTiles.set(m.id, b);
+    }
+    els.motionLibrary.appendChild(grid);
 }
 
-// Settings Modal Logic
-if (els.settingsBtn) {
-    els.settingsBtn.addEventListener('click', () => {
-        els.settingsModal.style.display = 'flex';
-    });
-    
-    els.closeSettingsBtn.addEventListener('click', () => {
-        els.settingsModal.style.display = 'none';
-    });
-    
-    els.refreshModelsBtn.addEventListener('click', async () => {
-        const url = els.llmUrlInput.value.trim();
-        els.refreshModelsBtn.textContent = '...';
-        els.refreshModelsBtn.disabled = true;
-        
-        try {
-            const resp = await fetch(`/api/local_models?url=${encodeURIComponent(url)}`);
-            const data = await resp.json();
-            
-            els.llmModelSelect.innerHTML = '';
-            if (data.data && Array.isArray(data.data)) {
-                data.data.forEach(m => {
-                    const opt = document.createElement('option');
-                    opt.value = m.id;
-                    opt.textContent = m.id;
-                    els.llmModelSelect.appendChild(opt);
-                });
-            } else if (data.error) {
-                const opt = document.createElement('option');
-                opt.value = '';
-                opt.textContent = `Error: ${data.error}`;
-                els.llmModelSelect.appendChild(opt);
-            }
-        } catch (e) {
-            els.llmModelSelect.innerHTML = `<option value="">Failed to fetch models</option>`;
-        }
-        
-        els.refreshModelsBtn.textContent = 'Refresh';
-        els.refreshModelsBtn.disabled = false;
-    });
-    
-    els.saveSettingsBtn.addEventListener('click', async () => {
-        const url = els.llmUrlInput.value.trim();
-        const model = els.llmModelSelect.value;
-        
-        if (url && model) {
-            els.saveSettingsBtn.textContent = 'Saving...';
-            try {
-                await fetch('/api/config/llm', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ url: url + '/chat/completions', model: model })
-                });
-                // Switch to Local mode automatically if saved
-                if (currentLlmMode !== 'local') {
-                    currentLlmMode = 'local';
-                    els.modeToggleBtn.textContent = 'Mode: Local';
-                    relay.publish('llm_mode', { mode: currentLlmMode });
-                }
-            } catch (e) {
-                console.error("Failed to save config", e);
-            }
-            els.saveSettingsBtn.textContent = 'Save & Apply';
-            els.settingsModal.style.display = 'none';
-        }
-    });
-}
-
-let faceTranscriptVisible = false;
-if (els.faceTranscriptBtn) {
-    els.faceTranscriptBtn.addEventListener('click', () => {
-        faceTranscriptVisible = !faceTranscriptVisible;
-        els.faceTranscriptBtn.classList.toggle('active', faceTranscriptVisible);
-        relay.publish('toggle_transcript', { show: faceTranscriptVisible });
-    });
-}
-
-document.getElementById('testGestureBtn')?.addEventListener('click', () => {
-    relay.publish('test_gesture', { gesture: 'hi' });
+els.motionSearch.addEventListener('input', (ev) => {
+    const q = ev.target.value.trim().toLowerCase();
+    for (const [id, btn] of motionTiles) {
+        const m = MOTION_BY_ID[id];
+        const hit = !q || id.includes(q) ||
+            m.label.toLowerCase().includes(q) || m.desc.toLowerCase().includes(q);
+        btn.style.display = hit ? '' : 'none';
+    }
+    // Hide a category heading once everything under it is filtered out.
+    for (const cat of MOTION_CATEGORIES) {
+        const grid = els.motionLibrary.querySelector(`.motion-grid[data-cat="${cat.id}"]`);
+        const label = els.motionLibrary.querySelector(`.cat-label[data-cat="${cat.id}"]`);
+        if (!grid || !label) continue;
+        const any = [...grid.children].some((c) => c.style.display !== 'none');
+        grid.style.display = any ? '' : 'none';
+        label.style.display = any ? '' : 'none';
+    }
 });
 
+els.stopMotionBtn.addEventListener('click', () => {
+    relay.publish('test_motion', { motion: 'stand' });
+});
+
+relay.on('motion', (payload) => {
+    if (!payload?.motion) return;
+    const m = MOTION_BY_ID[payload.motion];
+    els.nowMotion.textContent = m ? `${m.emoji} ${m.label}` : payload.motion;
+    for (const [id, btn] of motionTiles) btn.classList.toggle('active', id === payload.motion);
+});
+
+// ---------------- Expression ----------------
+// Normally automatic (see sentiment.js); these are a manual override that goes
+// through the display device so both faces and the log stay in step.
+const exprTiles = new Map();
+for (const e of EXPRESSIONS) {
+    const b = document.createElement('button');
+    b.className = 'e-btn';
+    b.type = 'button';
+    b.textContent = e;
+    b.addEventListener('click', () => relay.publish('set_expression', { emotion: e }));
+    els.exprRow.appendChild(b);
+    exprTiles.set(e, b);
+}
+relay.on('expression', (payload) => {
+    if (!payload?.emotion) return;
+    for (const [name, btn] of exprTiles) btn.classList.toggle('active', name === payload.emotion);
+});
+
+// ---------------- Simulation view ----------------
+els.camBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+        els.camBtns.forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        relay.publish('sim_view', { preset: btn.dataset.cam });
+    });
+});
+
+let follow = true;
+els.followBtn.addEventListener('click', () => {
+    follow = !follow;
+    els.followBtn.setAttribute('aria-pressed', String(follow));
+    relay.publish('sim_follow', { on: follow });
+});
+
+let gridOn = true;
+els.gridBtn.addEventListener('click', () => {
+    gridOn = !gridOn;
+    els.gridBtn.setAttribute('aria-pressed', String(gridOn));
+    relay.publish('sim_grid', { on: gridOn });
+});
+
+els.recenterBtn.addEventListener('click', () => relay.publish('sim_recenter', {}));
+
+let camOn = false;
+els.camToggleBtn.addEventListener('click', () => {
+    camOn = !camOn;
+    els.camToggleBtn.setAttribute('aria-pressed', String(camOn));
+    relay.publish('show_camera', { on: camOn });
+});
+
+// ---------------- Voice brain selection ----------------
+// "auto" tries Ultravox and falls back to Web Speech when the subscription is
+// out of calls. The explicit buttons exist because that failure happens
+// mid-demo, and editing .env + restarting is not an option at that moment.
+els.brainBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+        els.brainBtns.forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        const brain = btn.dataset.brain;
+        relay.publish('set_brain', { brain: brain === 'auto' ? null : brain });
+    });
+});
+
+const BRAIN_LABEL = {
+    ultravox: 'Ultravox realtime',
+    nvidia: 'Web Speech + NVIDIA',
+    none: 'no brain',
+};
+relay.on('brain', (payload) => {
+    const b = payload?.brain || 'none';
+    els.brainText.textContent = BRAIN_LABEL[b] || b;
+    els.brainPill.dataset.state =
+        b === 'none' ? 'offline' : b === 'ultravox' ? 'online' : 'speaking';
+});
+
+// Show the server's policy before anything is powered on, so a missing key is
+// visible up front rather than as a failed call.
+(async () => {
+    try {
+        const res = await fetch('/api/mode');
+        if (!res.ok) return;
+        const m = await res.json();
+        const notes = [];
+        if (!m.ultravox_configured) notes.push('no ultravox key');
+        if (!m.nvidia_configured) notes.push('no nvidia key');
+        els.modeNote.textContent =
+            `brain policy ${m.mode}${notes.length ? ` · ${notes.join(' · ')}` : ''} · ${m.nvidia_model}`;
+        const match = [...els.brainBtns].find((b) => b.dataset.brain === m.mode);
+        if (match) {
+            els.brainBtns.forEach((b) => b.classList.remove('active'));
+            match.classList.add('active');
+        }
+    } catch (e) { /* dashboard still works without it */ }
+})();
+
+// ---------------- Power / mute / text ----------------
 els.powerBtn.addEventListener('click', () => {
     isPowerOn = !isPowerOn;
     relay.publish('power', { on: isPowerOn });
@@ -143,102 +244,144 @@ els.powerBtn.addEventListener('click', () => {
 
 els.muteBtn.addEventListener('click', () => {
     isMuted = !isMuted;
-    els.muteBtn.textContent = isMuted ? "Unmute Mic" : "Mute Mic";
+    els.muteBtn.textContent = isMuted ? 'Unmute mic' : 'Mute mic';
+    els.muteBtn.classList.toggle('active', isMuted);
     relay.publish('mute', { muted: isMuted });
 });
 
-els.textSend.addEventListener('click', () => {
+els.composer.addEventListener('submit', (e) => {
+    e.preventDefault();
     const text = els.textInput.value.trim();
-    if (text) {
-        relay.publish('text', { text });
-        els.textInput.value = '';
-    }
-});
-els.textInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') els.textSend.click();
+    if (!text) return;
+    relay.publish('text', { text });
+    els.textInput.value = '';
 });
 
-// Relay events
+els.clearConvoBtn.addEventListener('click', () => {
+    els.transcript.innerHTML = '<div class="empty">Cleared.</div>';
+    userTurn = null;
+    botTurn = null;
+    lastRole = null;
+    lastText = null;
+});
+
+// ---------------- Status ----------------
 relay.on('status', (payload) => {
     els.statusPill.dataset.state = payload.state;
-    els.statusText.textContent = payload.state === 'online' ? 'Online' :
-        payload.state === 'connecting' ? 'Connecting...' :
+    els.statusText.textContent =
+        payload.state === 'online' ? 'Online' :
+        payload.state === 'connecting' ? 'Connecting…' :
         payload.state === 'error' ? (payload.detail || 'Error') : 'Offline';
-    
-    isPowerOn = (payload.state === 'online' || payload.state === 'connecting');
-    els.powerBtn.textContent = isPowerOn ? 'Power Off' : 'Power On';
+
+    isPowerOn = payload.state === 'online' || payload.state === 'connecting';
+    els.powerBtn.textContent = isPowerOn ? 'Power off' : 'Power on';
     els.powerBtn.classList.toggle('danger', isPowerOn);
+    els.powerBtn.classList.toggle('primary', !isPowerOn);
 });
 
-let userLine = null;
-let botLine = null;
+// ---------------- Conversation ----------------
+let userTurn = null;
+let botTurn = null;
+
+function makeTurn(role) {
+    const wrap = document.createElement('div');
+    wrap.className = `turn ${role}`;
+    const who = document.createElement('div');
+    who.className = 'who';
+    who.textContent = role === 'user' ? 'You' : 'Robot';
+    const bubble = document.createElement('div');
+    bubble.className = 'bubble';
+    wrap.append(who, bubble);
+    appendPinned(els.transcript, wrap);
+    return bubble;
+}
+
+let lastRole = null;
+let lastText = null;
 
 relay.on('transcript', (payload) => {
-    if (payload.isNew || (payload.role === 'user' && !userLine) || (payload.role === 'bot' && !botLine)) {
-        const div = document.createElement("div");
-        div.className = `line ${payload.role}`;
-        const b = document.createElement("b");
-        b.textContent = `${payload.role === 'user' ? 'You' : 'Robot'}: `;
-        div.appendChild(b);
-        const span = document.createElement("span");
-        div.appendChild(span);
-        els.transcript.appendChild(div);
-        
-        if (payload.role === 'user') userLine = span;
-        else botLine = span;
+    const role = payload.role === 'user' ? 'user' : 'bot';
+    const text = payload.text ?? '';
+
+    // Idempotent by design. The same line can arrive more than once — a revised
+    // Ultravox transcript, a relay loopback, a re-publish — and the old
+    // alternation logic turned every repeat into a duplicate bubble.
+    if (role === lastRole && text === lastText) return;
+
+    // A new bubble only when the speaker changes or the sender says so;
+    // otherwise the existing bubble is updated in place as the text firms up.
+    const speakerChanged = role !== lastRole;
+    if (speakerChanged || payload.isNew) {
+        if (role === 'user') userTurn = makeTurn('user');
+        else botTurn = makeTurn('bot');
     }
-    
-    if (payload.role === 'user' && userLine) userLine.textContent = payload.text;
-    if (payload.role === 'bot' && botLine) botLine.textContent = payload.text;
-    
+    if (role === 'user' && !userTurn) userTurn = makeTurn('user');
+    if (role === 'bot' && !botTurn) botTurn = makeTurn('bot');
+
+    const target = role === 'user' ? userTurn : botTurn;
+    if (target) target.textContent = text;
+
+    lastRole = role;
+    lastText = text;
     els.transcript.scrollTop = els.transcript.scrollHeight;
 });
 
-relay.on('log', (payload) => {
-    const div = document.createElement("div");
-    div.className = "line";
-    div.textContent = `${new Date().toLocaleTimeString([], { hour12: false })} · ${payload.text}`;
-    
-    const targetEl = payload.kind === 'task' ? els.taskList : els.actionLog;
-    targetEl.appendChild(div);
-    targetEl.scrollTop = targetEl.scrollHeight;
-    while (targetEl.children.length > 300) targetEl.removeChild(targetEl.firstChild);
-});
+// ---------------- Activity + tasks ----------------
+let logN = 0;
+let taskN = 0;
 
-// Connect
-relay.connect();
+function logLine(text) {
+    const div = document.createElement('div');
+    div.className = 'line';
+    // Colour-code the three things worth spotting at a glance.
+    if (/fail|error|unavailable|unreachable|gave up/i.test(text)) div.classList.add('is-error');
+    else if (/^body →|motion/i.test(text)) div.classList.add('is-motion');
+    else if (/^expression →/i.test(text)) div.classList.add('is-face');
 
-// WebRTC Video Receiver
-const remoteVideo = document.getElementById('remoteVideo');
-let rtcPeerConnection = null;
-
-function requestStream() {
-    relay.publish('webrtc_request', {});
+    const ts = document.createElement('span');
+    ts.className = 'ts';
+    ts.textContent = new Date().toLocaleTimeString([], { hour12: false });
+    const msg = document.createElement('span');
+    msg.className = 'msg';
+    msg.textContent = text;
+    div.append(ts, msg);
+    return div;
 }
 
-relay.on('open', () => {
-    requestStream();
+relay.on('log', (payload) => {
+    const node = logLine(payload.text);
+    if (payload.kind === 'task') {
+        appendPinned(els.taskList, node);
+        els.taskCount.textContent = ++taskN;
+    } else {
+        appendPinned(els.actionLog, node);
+        els.logCount.textContent = ++logN;
+    }
 });
+
+relay.connect();
+
+// ---------------- WebRTC camera receiver ----------------
+let rtcPeerConnection = null;
+
+relay.on('open', () => relay.publish('webrtc_request', {}));
 
 relay.on('webrtc_offer', async (payload) => {
     if (!payload.offer) return;
-    if (rtcPeerConnection) {
-        rtcPeerConnection.close();
-    }
-    
+    if (rtcPeerConnection) rtcPeerConnection.close();
+
     rtcPeerConnection = new RTCPeerConnection({
-        iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+        iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
     });
 
     rtcPeerConnection.onicecandidate = (e) => {
-        if (e.candidate) {
-            relay.publish('webrtc_ice_control', { candidate: e.candidate });
-        }
+        if (e.candidate) relay.publish('webrtc_ice_control', { candidate: e.candidate });
     };
 
     rtcPeerConnection.ontrack = (e) => {
-        if (remoteVideo && e.streams && e.streams[0]) {
-            remoteVideo.srcObject = e.streams[0];
+        if (els.remoteVideo && e.streams && e.streams[0]) {
+            els.remoteVideo.srcObject = e.streams[0];
+            els.camFrame?.classList.add('live');
         }
     };
 

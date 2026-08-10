@@ -41,7 +41,15 @@ export class Robot {
   // ------------------------------------------------------------
   // Dispatch — name + args from the Live API -> result object back
   // ------------------------------------------------------------
-  execute(name, args) {
+  /**
+   * @param {string} name tool name
+   * @param {object} args tool arguments
+   * @param {{quiet?: boolean}} opts quiet skips the onAction callback. Used by
+   *   the walk integrator, which steps the pose 4x a second — logging each step
+   *   buried every other line in the activity feed under identical move_robot
+   *   entries for as long as the robot was walking.
+   */
+  execute(name, args, opts = {}) {
     args = args || {};
     let result;
     try {
@@ -56,7 +64,7 @@ export class Robot {
     } catch (e) {
       result = { status: "error", reason: String(e?.message || e) };
     }
-    this.onAction(name, args, result);
+    if (!opts.quiet) this.onAction(name, args, result);
     this.onState(this.snapshot());
     return result;
   }

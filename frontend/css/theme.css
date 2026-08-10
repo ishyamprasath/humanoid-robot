@@ -1,0 +1,332 @@
+/* =====================================================================
+   Robot — design system.
+   ONE source of truth for tokens and primitives, shared by the control
+   dashboard, the simulation, and the combined page. Previously each page
+   invented its own palette, spacing and button styles, which is exactly
+   why they looked assembled rather than designed.
+
+   Light, warm, editorial. Paper background, layered elevation, a single
+   restrained indigo accent, semantic colour used sparingly and only to
+   mean something.
+   ===================================================================== */
+
+:root {
+  /* ---- neutrals: warm paper, not clinical grey ---- */
+  --paper:        #f7f6f3;
+  --paper-tint:   #f1efea;
+  --surface:      #ffffff;
+  --surface-2:    #fbfaf8;
+  --surface-sunk: #f4f2ee;
+  --hover:        #f6f5f1;
+
+  --line:         #e7e4dd;
+  --line-strong:  #d8d4ca;
+  --line-faint:   #efedE7;
+
+  /* ---- ink ---- */
+  --ink:          #1b1b1f;
+  --ink-strong:   #0b0b0d;
+  --ink-muted:    #6d6b66;
+  --ink-subtle:   #9a968c;
+  --ink-onaccent: #ffffff;
+
+  /* ---- accent: one colour, used with intent ---- */
+  --accent:       #4f46e5;
+  --accent-hover: #4338ca;
+  --accent-press: #3730a3;
+  --accent-soft:  #eef0fe;
+  --accent-line:  #c9caf9;
+  --accent-ring:  rgba(79, 70, 229, 0.16);
+
+  /* ---- semantic ---- */
+  --ok:        #0f9d6e;
+  --ok-soft:   #e8f8f1;
+  --ok-line:   #b6e6d3;
+  --warn:      #c77a06;
+  --warn-soft: #fdf5e6;
+  --warn-line: #f0dcae;
+  --err:       #d3453f;
+  --err-soft:  #fdeeed;
+  --err-line:  #f2c4c1;
+
+  /* ---- radii ---- */
+  --r-xs: 6px;
+  --r-sm: 9px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --r-xl: 22px;
+  --r-full: 999px;
+
+  /* ---- elevation: warm-tinted, layered, never a single hard drop ---- */
+  --sh-xs: 0 1px 2px rgba(28, 25, 20, 0.04);
+  --sh-sm: 0 1px 2px rgba(28, 25, 20, 0.04), 0 2px 5px rgba(28, 25, 20, 0.04);
+  --sh-md: 0 2px 4px rgba(28, 25, 20, 0.03), 0 8px 18px rgba(28, 25, 20, 0.06);
+  --sh-lg: 0 4px 8px rgba(28, 25, 20, 0.04), 0 18px 40px rgba(28, 25, 20, 0.08);
+  --sh-inset: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+
+  /* ---- spacing rhythm (4px base) ---- */
+  --s1: 4px;  --s2: 8px;  --s3: 12px; --s4: 16px;
+  --s5: 20px; --s6: 24px; --s8: 32px; --s10: 40px;
+
+  /* ---- motion ---- */
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  --t-fast: 120ms;
+  --t: 180ms;
+  --t-slow: 300ms;
+
+  /* ---- type ---- */
+  --font: "Inter", "Segoe UI Variable Text", "Segoe UI", -apple-system,
+          BlinkMacSystemFont, system-ui, sans-serif;
+  --mono: "JetBrains Mono", "SF Mono", "Cascadia Mono", ui-monospace,
+          Consolas, monospace;
+
+  color-scheme: light;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+* { margin: 0; padding: 0; }
+
+html { -webkit-text-size-adjust: 100%; }
+
+body {
+  font-family: var(--font);
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--ink);
+  background: var(--paper);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  font-feature-settings: "cv05" 1, "ss01" 1;
+}
+
+/* ─────────────────────────────────────────────────────────────
+   Typography primitives
+   ───────────────────────────────────────────────────────────── */
+.t-title    { font-size: 15px; font-weight: 620; letter-spacing: -0.01em; color: var(--ink-strong); }
+.t-sub      { font-size: 11.5px; color: var(--ink-subtle); letter-spacing: 0; }
+.t-label {
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--ink-subtle);
+}
+.t-num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+/* ─────────────────────────────────────────────────────────────
+   Card / panel
+   ───────────────────────────────────────────────────────────── */
+.card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  box-shadow: var(--sh-sm);
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+  padding: var(--s3) var(--s4);
+  border-bottom: 1px solid var(--line-faint);
+}
+
+/* ─────────────────────────────────────────────────────────────
+   Buttons — one implementation, three weights
+   ───────────────────────────────────────────────────────────── */
+.btn {
+  --btn-bg: var(--surface);
+  --btn-fg: var(--ink);
+  --btn-bd: var(--line-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  font-family: var(--font);
+  font-size: 12.5px;
+  font-weight: 520;
+  line-height: 1;
+  padding: 9px 14px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--btn-bd);
+  background: var(--btn-bg);
+  color: var(--btn-fg);
+  box-shadow: var(--sh-xs), var(--sh-inset);
+  cursor: pointer;
+  white-space: nowrap;
+  text-decoration: none;
+  transition: background var(--t-fast) var(--ease),
+              border-color var(--t-fast) var(--ease),
+              color var(--t-fast) var(--ease),
+              box-shadow var(--t-fast) var(--ease),
+              transform var(--t-fast) var(--ease);
+}
+.btn:hover { background: var(--hover); border-color: var(--line-strong); }
+.btn:active { transform: translateY(0.5px); box-shadow: none; }
+.btn:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-ring); border-color: var(--accent); }
+.btn[disabled] { opacity: 0.5; cursor: not-allowed; }
+
+.btn.primary {
+  --btn-bg: var(--accent);
+  --btn-fg: var(--ink-onaccent);
+  --btn-bd: var(--accent);
+  box-shadow: 0 1px 2px rgba(79, 70, 229, 0.25), 0 4px 12px rgba(79, 70, 229, 0.18);
+  font-weight: 580;
+}
+.btn.primary:hover { --btn-bg: var(--accent-hover); --btn-bd: var(--accent-hover); }
+.btn.primary:active { --btn-bg: var(--accent-press); }
+
+.btn.danger {
+  --btn-fg: var(--err);
+  --btn-bd: var(--err-line);
+  --btn-bg: var(--err-soft);
+}
+.btn.danger:hover { --btn-bg: #fce3e1; --btn-bd: var(--err); }
+
+.btn.ghost { --btn-bg: transparent; --btn-bd: transparent; box-shadow: none; color: var(--ink-muted); }
+.btn.ghost:hover { --btn-bg: var(--hover); color: var(--ink); }
+
+.btn.sm { font-size: 11.5px; padding: 7px 11px; }
+.btn.icon { padding: 8px; width: 34px; }
+
+.btn.active,
+.btn[aria-pressed="true"] {
+  --btn-bg: var(--accent-soft);
+  --btn-fg: var(--accent);
+  --btn-bd: var(--accent-line);
+  box-shadow: none;
+}
+
+/* ─────────────────────────────────────────────────────────────
+   Segmented control
+   ───────────────────────────────────────────────────────────── */
+.seg {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  background: var(--surface-sunk);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+}
+.seg > button {
+  font-family: var(--font);
+  font-size: 12px;
+  font-weight: 520;
+  color: var(--ink-muted);
+  background: transparent;
+  border: 0;
+  padding: 6px 12px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease),
+              box-shadow var(--t-fast) var(--ease);
+}
+.seg > button:hover { color: var(--ink); }
+.seg > button.active {
+  background: var(--surface);
+  color: var(--ink-strong);
+  font-weight: 580;
+  box-shadow: var(--sh-xs);
+}
+.seg > button:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--accent-ring); }
+
+/* ─────────────────────────────────────────────────────────────
+   Status pill — the dot carries the meaning, the text confirms it
+   ───────────────────────────────────────────────────────────── */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px 6px 10px;
+  border-radius: var(--r-full);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--sh-xs);
+  font-size: 11.5px;
+  font-weight: 520;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+.pill .dot {
+  width: 7px; height: 7px;
+  border-radius: 50%;
+  background: var(--ink-subtle);
+  flex: 0 0 auto;
+  position: relative;
+}
+.pill[data-state="online"]  { color: var(--ok); background: var(--ok-soft); border-color: var(--ok-line); }
+.pill[data-state="online"] .dot  { background: var(--ok); animation: halo 2.4s var(--ease) infinite; }
+.pill[data-state="connecting"] { color: var(--warn); background: var(--warn-soft); border-color: var(--warn-line); }
+.pill[data-state="connecting"] .dot { background: var(--warn); animation: halo 1s var(--ease) infinite; }
+.pill[data-state="speaking"] { color: var(--accent); background: var(--accent-soft); border-color: var(--accent-line); }
+.pill[data-state="speaking"] .dot { background: var(--accent); animation: halo 0.75s var(--ease) infinite; }
+.pill[data-state="listening"] { color: var(--ok); background: var(--ok-soft); border-color: var(--ok-line); }
+.pill[data-state="listening"] .dot { background: var(--ok); animation: halo 1.8s var(--ease) infinite; }
+.pill[data-state="error"] { color: var(--err); background: var(--err-soft); border-color: var(--err-line); }
+.pill[data-state="error"] .dot { background: var(--err); }
+/* "idle" and "offline" deliberately keep the neutral surface — a robot that is
+   simply not doing anything should not draw the eye. */
+.pill.mono { font-family: var(--mono); font-size: 11px; color: var(--ink); }
+
+@keyframes halo {
+  0%   { box-shadow: 0 0 0 0 currentColor; opacity: 1; }
+  70%  { box-shadow: 0 0 0 5px transparent; opacity: 0.6; }
+  100% { box-shadow: 0 0 0 0 transparent; opacity: 1; }
+}
+
+/* ─────────────────────────────────────────────────────────────
+   Inputs
+   ───────────────────────────────────────────────────────────── */
+.input {
+  font-family: var(--font);
+  font-size: 13px;
+  padding: 9px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+  outline: none;
+  box-shadow: var(--sh-xs);
+  transition: border-color var(--t-fast) var(--ease), box-shadow var(--t-fast) var(--ease);
+  min-width: 0;
+}
+.input::placeholder { color: var(--ink-subtle); }
+.input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-ring); }
+
+/* ─────────────────────────────────────────────────────────────
+   Scroll areas — thin, warm, only visible when there's overflow
+   ───────────────────────────────────────────────────────────── */
+.scroll {
+  overflow-y: auto;
+  min-height: 0;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+  overscroll-behavior: contain;
+}
+.scroll::-webkit-scrollbar { width: 10px; }
+.scroll::-webkit-scrollbar-track { background: transparent; }
+.scroll::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border-radius: var(--r-full);
+  border: 3px solid var(--surface);
+}
+.scroll::-webkit-scrollbar-thumb:hover { background: var(--ink-subtle); }
+
+/* ─────────────────────────────────────────────────────────────
+   Empty state
+   ───────────────────────────────────────────────────────────── */
+.empty {
+  padding: var(--s6) var(--s4);
+  text-align: center;
+  font-size: 12px;
+  color: var(--ink-subtle);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    transition-duration: 0.001ms !important;
+  }
+}

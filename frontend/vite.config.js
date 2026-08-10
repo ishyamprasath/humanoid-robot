@@ -71,12 +71,21 @@ export default defineConfig({
   server: {
     port: Number(process.env.PORT) || 5173,
     host: true,
+    // `npm run dev` gives HMR but no Python backend, so the API calls and the
+    // relay socket are proxied to it. Without this the dev server can't mint an
+    // Ultravox call or sync the three windows.
+    proxy: {
+      "/api": { target: "http://localhost:8080", changeOrigin: true },
+      "/relay": { target: "ws://localhost:8080", ws: true },
+    },
   },
   build: {
     rollupOptions: {
       input: {
         face: path.resolve(__dirname, 'face.html'),
         control: path.resolve(__dirname, 'control.html'),
+        simulation: path.resolve(__dirname, 'simulation.html'),
+        robot: path.resolve(__dirname, 'robot.html'),
       }
     }
   },

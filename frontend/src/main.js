@@ -1,40 +1,63 @@
 // ============================================================
-// Robot cognitive core — browser-native, zero backend.
+// Robot cognitive core — browser-native.
 //
 // The browser IS the robot's head: getUserMedia camera = eyes
-// (native ~30 fps on screen, throttled JPEG frames to the model),
-// AudioWorklet mic = ears (16 kHz PCM straight to Gemini Live),
-// WebAudio = voice (24 kHz, instant barge-in). Tool calls drive
-// the Robot world model. One process, one network hop.
+// (native ~30 fps on screen, feeding in-browser face recognition),
+// Ultravox = ears + voice over WebRTC, with instant barge-in.
+//
+// TWO brains, one tool dispatch:
+//   ultravox — realtime speech-to-speech. The good one.
+//   nvidia   — browser SpeechRecognition + NVIDIA chat (real tool calling) +
+//              browser speechSynthesis. Turn-based, but needs no Ultravox quota.
+//
+// ROBOT_MODE in .env picks one, or "auto" tries Ultravox and falls back to
+// nvidia when the call can't be created (an expired subscription is the usual
+// reason). The fallback is announced on screen — Gemini Live and the old
+// local-LLM mode were removed precisely because a SILENT switch between
+// pipelines made a failure in one look like a bug in another.
+//
+// Tool calls go to two bodies, from whichever brain is running:
+//   set_expression                 → the LED face on this screen
+//   perform_motion / stop_motion   → the 3D humanoid in simulation.html
+// This is a pure-simulation build; the physical ESP32 servo arm is gone.
 // ============================================================
 
 import {
-  API_KEY, ULTRAVOX_API_KEY, CAMERA_HFOV, MAX_RETRIES, MODEL, MODEL_FRAME_FPS,
-  MODEL_FRAME_JPEG_QUALITY, MODEL_FRAME_WIDTH, REGREET_COOLDOWN_MS,
-  RETRY_DELAY_MS, ROOM_HALF_METERS as ROOM_HALF, SEND_SAMPLE_RATE,
-  SYSTEM_PROMPT, VOICE_NAME,
+  CAMERA_HFOV, MAX_RETRIES, REGREET_COOLDOWN_MS,
+  RETRY_DELAY_MS, ROOM_HALF_METERS as ROOM_HALF,
+  SYSTEM_PROMPT, ULTRAVOX_MODEL, VOICE_NAME,
 } from "./config.js";
 import { FaceEngine } from "./faces.js";
 import { PeopleStore } from "./people-store.js";
 import { Robot } from "./robot.js";
 import { buildTools } from "./tools.js";
-import { GoogleGenAI, Modality } from "@google/genai";
-import { MicCapture, SpeakerPlayer } from "./audio.js";
+import { SpeakerPlayer } from "./audio.js";
 import { relay } from "./relay.js";
+import { LedFace, EXPRESSIONS as EXPRESSION_LIST } from "./face-renderer.js";
+import { MOTION_BY_ID, normalizeMotion } from "./motions.js";
+import { inferExpression, inferListeningExpression } from "./sentiment.js";
 import { UltravoxSession } from "ultravox-client";
 
 relay.connect();
 
 relay.on('display_mode', (payload) => {
-    if (payload.mode) {
-        document.body.className = "face-app mode-" + payload.mode;
-    }
+    if (!payload.mode) return;
+    // Only the standalone face device has face/camera/split layouts. This used
+    // to assign className outright, which on the combined /robot page deleted
+    // "sim-app combo-app" and collapsed the entire split layout the moment
+    // anyone touched the dashboard's display-mode buttons.
+    const b = document.body;
+    if (!b.classList.contains("face-app")) return;
+    b.classList.remove("mode-face", "mode-camera", "mode-split");
+    b.classList.add(`mode-${payload.mode}`);
 });
 relay.on('power', (payload) => {
-    if (payload.on !== state.powerOn) {
-        if (payload.on) powerOn();
-        else powerOff();
-    }
+    // Power OFF is unconditional. The old guard skipped the request whenever the
+    // dashboard and the face disagreed about the current state, which is exactly
+    // when you press Power Off — so a live Ultravox call could survive it and
+    // keep talking. If anyone asks to stop, stop.
+    if (!payload.on) powerOff();
+    else if (!state.powerOn) powerOn();
 });
 relay.on('mute', (payload) => {
     if (state.muted !== payload.muted) els.muteBtn.click();
@@ -46,24 +69,53 @@ relay.on('text', (payload) => {
     }
 });
 
-let requestedMode = 'auto';
-relay.on('llm_mode', (payload) => {
-    requestedMode = payload.mode;
-    logAction(`llm mode -> ${requestedMode}`);
-    if (state.powerOn) {
-        powerOff();
-        setTimeout(powerOn, 1000);
+// Dashboard / simulator test buttons — same code paths the model calls, so a
+// manual test proves the real thing rather than a parallel shortcut.
+relay.on('test_motion', (payload) => {
+    executeBodyTool("perform_motion", { motion: payload.motion });
+});
+relay.on('motion', (payload) => {
+    // Fired by the simulator's own palette; mirror it into the action log.
+    if (payload?.source === "sim" && payload.motion) {
+        state.motion = payload.motion;
+        logAction(`body → ${payload.motion} (from simulator)`);
+        hudShowGesture(motionLabel(payload.motion), payload.motion === "stand" ? null : "running");
     }
 });
-
-relay.on('toggle_transcript', (payload) => {
-    if (els.transcript) {
-        els.transcript.style.display = payload.show ? 'flex' : 'none';
-    }
+relay.on('expression', (payload) => {
+    if (payload?.source === "sim" && payload.emotion) setExpression(payload.emotion);
+});
+// Manual override from the dashboard. Goes through setExpression so it lands in
+// the action log and gets the same 7-second priority over auto-inference that a
+// deliberate tool call does.
+relay.on('set_expression', (payload) => {
+    if (payload?.emotion) setExpression(payload.emotion);
+});
+// The camera pane on the display page is toggled from the dashboard, since the
+// display itself has no controls.
+relay.on('show_camera', (payload) => {
+    const pane = document.getElementById("cameraContainer");
+    if (pane) pane.classList.toggle("show", !!payload?.on);
 });
 
-relay.on('test_gesture', (payload) => {
-    executeGesture({ gesture_name: payload.gesture });
+// A simulator window can open long after the conversation started. Re-announce
+// so it doesn't sit there showing "idle" while the robot is mid-sentence.
+relay.on('sim_hello', () => {
+    // Reloading the page briefly leaves the OLD instance connected, and it used
+    // to answer this hello with its retained pose — so a freshly loaded window
+    // inherited a motion and expression from a session that had already ended.
+    // A powered-off device now always answers with a neutral snapshot.
+    if (!state.powerOn) {
+        relay.publish("status", { state: "offline", detail: "" });
+        relay.publish("expression", { emotion: "neutral" });
+        relay.publish("motion", { motion: "stand" });
+        relay.publish("speaking", { speaking: false, level: 0 });
+        return;
+    }
+    relay.publish("status", { state: "online", detail: "" });
+    relay.publish("expression", { emotion: state.expression });
+    relay.publish("motion", { motion: state.motion });
+    relay.publish("speaking", { speaking: state.speaking, level: currentVolume });
 });
 
 // WebRTC Streaming to Control Dashboard
@@ -133,6 +185,7 @@ const els = {
   coordCam: $("coordCam"), coordWorldTarget: $("coordWorldTarget"),
   statGripper: $("statGripper"), statCurrentTask: $("statCurrentTask"),
   statVisitor: $("statVisitor"),
+  hudGesture: $("hudGesture"),
 };
 
 // ----------------------------------------------------------
@@ -150,65 +203,38 @@ const state = {
   visitor: null,   // null | "unknown" | person name
   speaking: false, // robot voice active (drives the mouth)
   expression: "neutral", // model-set emotion; the LED face eases toward it
+  motion: "stand", // whole-body motion currently running in the simulator
 };
 
-// LED-face animation state (eased each frame toward the target expression).
-const face = {
-  eyeOpen: 1, vEyeOpen: 0,
-  mouthOpen: 0, vMouthOpen: 0,
-  curve: 0.5, vCurve: 0,
-  eyeCurve: 0, vEyeCurve: 0,
-  eyeScale: 1, vEyeScale: 0,
-  gazeX: 0, vGazeX: 0,
-  gazeY: 0, vGazeY: 0,
-  browH: 0, vBrowH: 0,
-  browA: 0, vBrowA: 0,
-  tilt: 0, vTilt: 0,
-  aMouth: 0, vAMouth: 0,
-  aEyeScale: 0, vAEyeScale: 0,
-  aBrowH: 0, vABrowH: 0,
-  intensity: 0.5, vIntensity: 0,
-  r: 52, vR: 0,
-  g: 222, vG: 0,
-  b: 244, vB: 0,
-  browAlpha: 0, vBrowAlpha: 0,
-  blinkUntil: 0,
-  nextBlink: 0,
-};
+// The LED face is rendered by the SAME class the simulator uses for the
+// humanoid's head, so the two screens can never drift apart.
+const ledFace = new LedFace(els.robotFace);
 
 // Clean up hot-reloaded stale instances
-if (window.activeWebSocket) {
-    console.log("🔌 Closing stale hot-reloaded WebSocket...");
-    try { window.activeWebSocket.close(); } catch(e){}
-}
-if (window.activeSpeechRecognition) {
-    console.log("🎙️ Stopping stale hot-reloaded SpeechRecognition...");
-    try { window.activeSpeechRecognition.stop(); } catch(e){}
+if (window.activeUltravoxSession) {
+    console.log("🔌 Leaving stale hot-reloaded Ultravox call...");
+    try { window.activeUltravoxSession.leaveCall(); } catch(e){}
+    window.activeUltravoxSession = null;
 }
 
-let ws = null;
-let sttRec = null;
-let ai = null;
 let session = null;
-let mic = null;
+// Held separately from `session` so a call that is still inside joinCall() when
+// Power Off lands can still be left — that race is what kept the robot talking.
+let lastUvSession = null;
 let player = null;
-const synth = window.speechSynthesis;
 let sessionGen = 0;        // guards stale callbacks after power-off
-let isSttProcessing = false;
-let audioCtx = null;       // Reusable AudioContext to avoid Chrome limit errors
-
+let brainName = "none";    // "ultravox" | "nvidia" | "none"
 
 let camStream = null;
-let frameTimer = null;
 let retries = 0;
 let userLine = null, botLine = null;
 
 let currentSessionId = null;
 const lastTaskStatuses = new Map();
 
-// Premium Voice Visualizer State
+// Live speech level (0..1) tapped from the Ultravox downlink — drives the
+// mouth on both this face and the simulator's head.
 let currentVolume = 0;
-let wavePhase = 0;
 
 async function postLog(type, content) {
   if (!currentSessionId) return;
@@ -228,24 +254,6 @@ async function postLog(type, content) {
 }
 
 // ----------------------------------------------------------
-// base64 helpers
-// ----------------------------------------------------------
-function b64FromBytes(bytes) {
-  let bin = "";
-  const CH = 0x8000;
-  for (let i = 0; i < bytes.length; i += CH) {
-    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
-  }
-  return btoa(bin);
-}
-function bytesFromB64(b64) {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-// ----------------------------------------------------------
 // Status / logs / transcript
 // ----------------------------------------------------------
 function setStatus(st, detail = "") {
@@ -255,8 +263,11 @@ function setStatus(st, detail = "") {
     st === "connecting" ? "Connecting…" :
     st === "error" ? (detail || "Error") : "Offline";
   state.powerOn = st === "online" || st === "connecting";
-  els.powerBtn.textContent = state.powerOn ? "Power Off" : "Power On";
+  els.powerBtn.textContent = state.powerOn ? "Power off" : "Power on";
+  // Both classes are toggled: leaving `primary` on while adding `danger` let
+  // the accent style win, so the button never actually looked armed.
   els.powerBtn.classList.toggle("danger", state.powerOn);
+  els.powerBtn.classList.toggle("primary", !state.powerOn);
   relay.publish("status", { state: st, detail });
 }
 
@@ -394,12 +405,15 @@ function timeContext() {
   return `Today is ${dateStr}. Local time: ${timeStr} — ${timeOfDay()}.`;
 }
 
-function sendContext(text, complete) {
+// Vision/system context is injected as a normal user turn. deferResponse is
+// left off deliberately: these messages exist precisely so the robot speaks
+// first (proactively greeting whoever just walked into frame).
+function sendContext(text) {
   try {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'text', text: text }));
-    }
-  } catch {}
+    session?.sendText?.(text);
+  } catch (e) {
+    console.warn("sendContext failed:", e);
+  }
 }
 
 async function handlePersonChange(who) {
@@ -481,41 +495,132 @@ async function executePeopleTool(name, args) {
 }
 const PEOPLE_TOOLS = new Set(["remember_person", "remember_fact", "forget_person"]);
 
-const GESTURE_TOOLS = new Set(["execute_gesture"]);
-async function executeGesture(args) {
-  const gestureMap = {
-    "hi": "/gestureHi",
-    "clap": "/gestureClap",
-    "pickupdemo": "/gesturePickupDemo",
-    "rotate": "/gestureRotate",
-    "yes": "/gestureYes"
-  };
-  const g = args.gesture_name;
-  if (!gestureMap[g]) return { status: "error", reason: `Unknown gesture "${g}"` };
-  
-  try {
-    const url = `http://10.235.127.62${gestureMap[g]}`;
-    await fetch(url, { method: 'GET', mode: 'no-cors' });
-    logAction(`🤖 gesture executed: ${g}`);
-    return { status: "success", gesture: g };
-  } catch(e) {
-    return { status: "error", reason: String(e) };
+// ----------------------------------------------------------
+// Body tools — the full humanoid in simulation.html.
+//
+// This process owns the conversation but not the 3D robot, so a motion is
+// published on the relay and the simulator animates it. Walking and turning
+// are also fed into the world model here, which keeps the dashboard's map and
+// heading readout honest instead of showing a robot frozen at the origin.
+// ----------------------------------------------------------
+const BODY_TOOLS = new Set(["perform_motion", "stop_motion"]);
+
+// Locomotion motions that should also move the world-model pose. Values are
+// [metres per second forward, degrees per second of yaw].
+const LOCOMOTION = {
+  walk_forward: [0.85, 0], walk_backward: [-0.45, 0], run: [2.1, 0],
+  turn_left: [0, 41], turn_right: [0, -41], spin: [0, 120],
+  side_step_left: [0, 0], side_step_right: [0, 0],
+};
+
+let motionDriveTimer = null;
+
+function motionLabel(id) {
+  const m = MOTION_BY_ID[id];
+  return m ? `${m.emoji} ${m.label}` : `🤖 ${id}`;
+}
+
+/** Keep the world model advancing while a looping locomotion motion runs. */
+function driveWorldModel(motionId) {
+  clearInterval(motionDriveTimer);
+  motionDriveTimer = null;
+  const drive = LOCOMOTION[motionId];
+  if (!drive) return;
+  const [mps, degPerSec] = drive;
+  if (!mps && !degPerSec) return;
+  const stepMs = 250;
+  motionDriveTimer = setInterval(() => {
+    if (!state.powerOn || state.motion !== motionId) {
+      clearInterval(motionDriveTimer);
+      motionDriveTimer = null;
+      return;
+    }
+    // quiet: this runs 4x a second for as long as the robot walks, and logging
+    // each step made the activity feed unreadable during any locomotion.
+    if (degPerSec) {
+      robot.execute("turn_robot", { angle_degrees: -degPerSec * (stepMs / 1000) }, { quiet: true });
+    }
+    if (mps) {
+      robot.execute("move_robot", {
+        direction: mps > 0 ? "forward" : "backward",
+        distance_cm: Math.abs(mps) * (stepMs / 1000) * 100,
+      }, { quiet: true });
+    }
+  }, stepMs);
+}
+
+function executeBodyTool(name, args) {
+  // Power off means the whole robot is off. Without this gate a dashboard motion
+  // tile (or a late tool call) could start the body moving seconds AFTER
+  // shutdown, leaving a "powered off" robot doing push-ups.
+  if (!state.powerOn && name !== "stop_motion") {
+    logAction(`ignored ${args?.motion || name} — robot is powered off`);
+    return { status: "error", reason: "robot is powered off; power on first" };
   }
+
+  if (name === "stop_motion") {
+    state.motion = "stand";
+    driveWorldModel(null);
+    relay.publish("motion", { motion: "stand" });
+    logAction("body → stop, back to idle stand");
+    hudShowGesture("⏹ Motion stopped", null);
+    postLog("action", { type: "motion", message: "stop_motion" });
+    return { status: "success", motion: "stand" };
+  }
+
+  if (name === "perform_motion") {
+    const id = normalizeMotion(args?.motion);
+    if (!id) {
+      return { status: "error", reason: `unknown motion "${args?.motion}"`, hint: "call stop_motion or pick a listed motion" };
+    }
+    const def = MOTION_BY_ID[id];
+    state.motion = id;
+    relay.publish("motion", { motion: id });
+    driveWorldModel(def.loop ? id : null);
+    logAction(`body → ${id}${def.loop ? " (looping)" : ""}`);
+    hudShowGesture(motionLabel(id), "running");
+    postLog("action", { type: "motion", message: `${id} (${def.loop ? "loop" : `${def.duration}ms`})` });
+    return {
+      status: "success",
+      motion: id,
+      looping: !!def.loop,
+      note: def.loop ? "running until stop_motion or another motion" : `runs for ~${def.duration}ms`,
+    };
+  }
+
+  return { status: "error", reason: `unknown body tool ${name}` };
 }
 
 // ----------------------------------------------------------
 // UI tools — drive the on-screen LED face (no robot/people side effects)
 // ----------------------------------------------------------
 const UI_TOOLS = new Set(["set_expression"]);
-const EXPRESSIONS = new Set([
-  "neutral", "happy", "excited", "curious",
-  "thinking", "surprised", "sad", "love", "sleepy",
-  "angry", "confused", "cheeky", "bored", "scared", "sassy",
-]);
+const EXPRESSIONS = new Set(EXPRESSION_LIST);
 
 function executeUiTool(name, args) {
   if (name === "set_expression") return setExpression(args.emotion);
   return { status: "error", reason: `unknown ui tool ${name}` };
+}
+
+// The face screen is the robot's only display, so the motion that a voice
+// command triggered has to be visible there — otherwise a tool call that fires
+// correctly is indistinguishable from one that silently didn't.
+let hudGestureTimer = null;
+
+function hudShowGesture(label, kind = "running") {
+  const el = els.hudGesture;
+  if (!el) return;
+  clearTimeout(hudGestureTimer);
+  el.textContent = label;
+  el.classList.remove("running", "error");
+  if (kind) el.classList.add(kind);
+  el.classList.add("show");
+
+  // No completion signal comes back from the simulator, so the badge is held
+  // a little past the longest motion rather than cleared on an event.
+  hudGestureTimer = setTimeout(() => {
+    el.classList.remove("show", "running", "error");
+  }, kind === "error" ? 4000 : 9000);
 }
 
 function setExpression(emotion) {
@@ -523,16 +628,62 @@ function setExpression(emotion) {
   if (!EXPRESSIONS.has(e)) {
     return { status: "error", reason: `unknown emotion "${emotion}"` };
   }
-  state.expression = e;
-  logAction(`expression → ${e}`);
+  // An explicit tool call outranks inference, and keeps outranking it briefly —
+  // otherwise the next spoken line's auto-detected mood would immediately
+  // overwrite the emotion the model deliberately chose.
+  explicitExpressionUntil = performance.now() + EXPLICIT_HOLD_MS;
+  applyExpression(e, "tool");
   return { status: "success", expression: e };
 }
 
 // ----------------------------------------------------------
-// Camera — native-fps preview + throttled model frames
+// Automatic expression — the face reacts to what it says.
+//
+// Nobody should have to tell a robot "make a happy expression". Every reply is
+// scored by sentiment.js and the face follows on its own; set_expression is now
+// an override rather than the only way the face ever moves.
 // ----------------------------------------------------------
-const frameCanvas = document.createElement("canvas");
+const EXPLICIT_HOLD_MS = 7000;
+let explicitExpressionUntil = 0;
 
+function applyExpression(e, source) {
+  if (state.expression === e) return;
+  state.expression = e;
+  logAction(`expression → ${e}${source === "auto" ? " (auto)" : ""}`);
+  // The simulator's head runs the same face, so it needs the same emotion.
+  relay.publish("expression", { emotion: e });
+}
+
+/** Set the face from a line of the robot's own speech. */
+function autoExpressFromSpeech(text) {
+  if (performance.now() < explicitExpressionUntil) return;
+  const e = inferExpression(text);
+  if (e && EXPRESSIONS.has(e)) applyExpression(e, "auto");
+}
+
+/** React while the user is still talking, so the face isn't frozen mid-turn. */
+function autoExpressFromUser(text) {
+  if (performance.now() < explicitExpressionUntil) return;
+  const e = inferListeningExpression(text);
+  if (e && EXPRESSIONS.has(e)) applyExpression(e, "auto");
+}
+
+// The simulator can't see this window's audio, so speaking state is published.
+// Throttled to state changes plus a slow level tick — an unthrottled per-frame
+// publish would flood the relay socket with hundreds of messages a second.
+let lastSpeakingPublish = 0;
+function publishSpeaking(force = false) {
+  const now = performance.now();
+  if (!force && now - lastSpeakingPublish < 120) return;
+  lastSpeakingPublish = now;
+  relay.publish("speaking", { speaking: state.speaking, level: currentVolume });
+}
+
+// ----------------------------------------------------------
+// Camera — native-fps preview feeding in-browser face recognition.
+// Nothing is uploaded: Ultravox is an audio pipeline, and identity comes from
+// the local face engine, so the video never leaves this machine.
+// ----------------------------------------------------------
 async function startCamera() {
   try {
     camStream = await navigator.mediaDevices.getUserMedia({
@@ -570,370 +721,94 @@ async function bootCamera() {
   }
 }
 
-function startFrameUpload(gen) {
-  const video = els.cameraFeed;
-  const interval = 1000 / MODEL_FRAME_FPS;
-  frameTimer = setInterval(() => {
-    if (gen !== sessionGen || !session || !video.videoWidth) return;
-    const scale = MODEL_FRAME_WIDTH / video.videoWidth;
-    frameCanvas.width = MODEL_FRAME_WIDTH;
-    frameCanvas.height = Math.round(video.videoHeight * scale);
-    const ctx2d = frameCanvas.getContext("2d");
-    ctx2d.drawImage(video, 0, 0, frameCanvas.width, frameCanvas.height);
-    frameCanvas.toBlob(
-      async (blob) => {
-        if (!blob || gen !== sessionGen || !session) return;
-        const bytes = new Uint8Array(await blob.arrayBuffer());
-        try {
-          session.sendRealtimeInput({
-            video: { data: b64FromBytes(bytes), mimeType: "image/jpeg" },
-          });
-        } catch {}
-      },
-      "image/jpeg",
-      MODEL_FRAME_JPEG_QUALITY,
-    );
-  }, interval);
-}
-
 // ----------------------------------------------------------
-// Local LLM & Web Speech Integration
+// Quota guards for the Ultravox brain.
+//
+// A realtime call bills for as long as it is open, so the two expensive
+// mistakes are (a) two tabs each holding their own call and (b) a call left
+// running with nobody talking. The backend caps duration and hangs up on
+// silence; this side stops the duplicate-call case, which the backend cannot
+// see, and tidies up locally.
 // ----------------------------------------------------------
+const BRAIN_LOCK_KEY = "robot_brain_owner";
+const CLIENT_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+const LOCK_STALE_MS = 6000;
+let brainLockTimer = null;
 
-function initSpeechRecognition(wsRef) {
-    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SpeechRecognition) {
-        console.error("SpeechRecognition not supported in this browser");
-        logAction("SpeechRecognition not supported");
-        return null;
-    }
-    const rec = new SpeechRecognition();
-    rec.continuous = true;
-    rec.interimResults = true;
-    rec.lang = 'en-US';
-
-    let silenceTimer = null;
-    let latestTranscript = '';
-
-    rec.onstart = () => {
-        console.log("🎙️ Speech recognition active");
-        logAction("microphone hot");
-        isSttProcessing = false;
-        latestTranscript = '';
-    };
-
-    rec.onerror = (e) => {
-        console.error("🎙️ Speech recognition error:", e.error);
-        logAction(`mic error: ${e.error}`);
-    };
-
-    rec.onend = () => {
-        console.log("🎙️ Speech recognition disconnected");
-        if (silenceTimer) clearTimeout(silenceTimer);
-        // Auto-restart if ws is open, not muted, and we are NOT currently processing or speaking
-        if (ws && ws.readyState === WebSocket.OPEN && !state.muted && !isSttProcessing && !state.speaking) {
-            console.log("🎙️ Restarting Speech recognition...");
-            try { rec.start(); } catch(err) {
-                console.error("Failed to restart speech recognition:", err);
-            }
-        } else {
-            logAction("microphone off");
-        }
-    };
-
-    rec.onresult = (event) => {
-        if (isSttProcessing) return; // Ignore input if already processing
-        
-        let final = '';
-        let interim = '';
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-            if (event.results[i].isFinal) {
-                final += event.results[i][0].transcript;
-            } else {
-                interim += event.results[i][0].transcript;
-            }
-        }
-        
-        let currentText = final || interim;
-        if (currentText) {
-            latestTranscript = currentText.trim();
-        }
-
-        // Reset the silence timer
-        if (silenceTimer) clearTimeout(silenceTimer);
-        
-        if (latestTranscript && wsRef && wsRef.readyState === WebSocket.OPEN && !state.muted) {
-            silenceTimer = setTimeout(() => {
-                isSttProcessing = true;
-                console.log("🎙️ Smart Silence Detected! Sending:", latestTranscript);
-                transcriptDelta("user", latestTranscript);
-                userLine = null;
-                wsRef.send(JSON.stringify({ type: 'text', text: latestTranscript }));
-                
-                // Stop the recognition immediately to prevent further result events
-                try { rec.stop(); } catch(e){}
-            }, 1400); // 1.4 seconds of silence to balance speed and breath pauses
-        }
-    };
-    
-    return rec;
+/** Who currently owns the brain, or null. A holder that stopped heart-beating
+ *  is treated as gone — otherwise a crashed tab would lock everyone out. */
+function brainLockHolder() {
+  try {
+    const raw = localStorage.getItem(BRAIN_LOCK_KEY);
+    if (!raw) return null;
+    const { id, ts } = JSON.parse(raw);
+    return Date.now() - ts > LOCK_STALE_MS ? null : id;
+  } catch (e) {
+    return null;
+  }
 }
 
-function playRobotBeep() { 
+function claimBrainLock() {
+  const write = () => {
     try {
-        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-        if (!AudioContextClass) return;
-        if (!audioCtx) {
-            audioCtx = new AudioContextClass();
-        }
-        if (audioCtx.state === 'suspended') {
-            audioCtx.resume();
-        }
-        const osc = audioCtx.createOscillator();
-        const gain = audioCtx.createGain();
-        osc.connect(gain);
-        gain.connect(audioCtx.destination);
-        
-        osc.type = 'sine';
-        // Classic high-pitched double-beep
-        osc.frequency.setValueAtTime(880, audioCtx.currentTime);
-        osc.frequency.setValueAtTime(1100, audioCtx.currentTime + 0.08);
-        
-        gain.gain.setValueAtTime(0.08, audioCtx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.22);
-        
-        osc.start();
-        osc.stop(audioCtx.currentTime + 0.22);
-    } catch(e) {
-        console.error("Failed to play robot beep:", e);
-    }
+      localStorage.setItem(BRAIN_LOCK_KEY, JSON.stringify({ id: CLIENT_ID, ts: Date.now() }));
+    } catch (e) { /* private mode — degrade to no lock */ }
+  };
+  write();
+  clearInterval(brainLockTimer);
+  brainLockTimer = setInterval(write, 2000);
 }
 
-function cleanSpeechText(text) {
-    if (!text) return "";
-    
-    let clean = text
-        // Strip emojis and symbols that speech engines pronounce literally
-        .replace(/[\u{1F300}-\u{1F9FF}\u{2600}-\u{27BF}]/gu, '')
-        // Strip asterisks (*) and underscores (_) commonly outputted by LLMs for formatting
-        .replace(/\*/g, '')
-        .replace(/_/g, '')
-        // Replace double hyphens with a space
-        .replace(/--/g, ' ')
-        // Clean up stuttering notations like "Wh.. what" or "w-w-what"
-        .replace(/\b(\w+)\.\.\s*\1\b/gi, '$1')
-        .replace(/\b\w+-\w+-\b/gi, '')
-        .replace(/\b(\w)-\1-(\w+)\b/gi, '$2')
-        .replace(/\b(\w)-(\w+)\b/gi, '$2')
-        .replace(/\b(\w)\.\.(\w+)\b/gi, (match, g1, g2) => {
-            if (g2.startsWith(g1.toLowerCase()) || g2.startsWith(g1.toUpperCase())) {
-                return g2;
-            }
-            return match;
-        })
-        .replace(/\bwh\.\.\s*what\b/gi, 'what')
-        .replace(/\b(\w+)-\1\b/gi, '$1')
-        // Replace multiple dots (e.g. "hello.. how") with space/comma
-        .replace(/\.{2,}/g, ' ')
-        // Clean up extra spacing
-        .replace(/\s+/g, ' ')
-        .trim();
-        
-    return clean;
+function releaseBrainLock() {
+  clearInterval(brainLockTimer);
+  brainLockTimer = null;
+  try {
+    if (brainLockHolder() === CLIENT_ID) localStorage.removeItem(BRAIN_LOCK_KEY);
+  } catch (e) { /* nothing to release */ }
 }
 
-function speak(text, prosody = {}, onStart, onEnd) {
-    synth.cancel(); // Stop current speech
-    
-    // Stop the mic immediately so it doesn't listen during playback
-    if (sttRec) {
-        try { sttRec.stop(); } catch(e){} 
-    }
+// A closing tab must drop its call, or the plan keeps paying for it until the
+// server-side ceiling expires.
+window.addEventListener("pagehide", () => {
+  if (state.powerOn) { try { powerOff(); } catch (e) {} }
+  releaseBrainLock();
+});
 
-    // Play robot beep sound effect if text contains "beep" or "boop"
-    const hasBeeps = /beep|boop/i.test(text);
-    if (hasBeeps) {
-        playRobotBeep();
-    }
-
-    // Clean up stutters and strip beep/boop words from speech synthesis
-    let cleanText = cleanSpeechText(text)
-        .replace(/\bbeep\b/gi, '')
-        .replace(/\bboop\b/gi, '')
-        .replace(/\s+/g, ' ')
-        .trim();
-
-    const utterance = new SpeechSynthesisUtterance(cleanText);
-    
-    const voices = synth.getVoices();
-    const preferredVoices = [
-        'Microsoft Sonia Online (Natural)',
-        'Microsoft Aria Online (Natural)',
-        'Microsoft Jenny Online (Natural)',
-        'Google US English',
-        'Samantha',
-        'Alex'
-    ];
-
-    let selectedVoice = voices.find(v => v.lang.startsWith('en'));
-    for (const name of preferredVoices) {
-        const found = voices.find(v => v.name.includes(name));
-        if (found) {
-            selectedVoice = found;
-            break;
-        }
-    }
-
-    if (selectedVoice) utterance.voice = selectedVoice;
-    
-    // Apply LLM prosody formatting
-    utterance.pitch = 0.5 + (prosody.pitch || 0.5);
-    utterance.rate = Math.max(0.5, Math.min(2, prosody.speed || 1.0));
-    utterance.volume = Math.max(0, Math.min(1, prosody.volume || 0.9));
-    
-    let safetyTimeout = null;
-    const cleanup = () => {
-        if (safetyTimeout) {
-            clearTimeout(safetyTimeout);
-            safetyTimeout = null;
-        }
-        state.speaking = false;
-        els.speakingDot?.classList.remove("active");
-        
-        // Restart speech recognition after speech finishes
-        isSttProcessing = false;
-        if (sttRec && ws && ws.readyState === WebSocket.OPEN && !state.muted) {
-            console.log("🎙️ Speech finished/reset. Restarting mic...");
-            try { sttRec.start(); } catch(e){}
-        }
-    };
-
-    utterance.onstart = () => {
-        state.speaking = true;
-        els.speakingDot?.classList.add("active");
-        if (onStart) onStart();
-        
-        // Safety timeout: dynamic duration based on character count (approx 12 characters per second + 8s buffer)
-        const safetyDuration = Math.max(15000, (cleanText.length / 12) * 1000 + 8000);
-        safetyTimeout = setTimeout(() => {
-            console.warn("🎙️ Speech synthesis took too long or got stuck. Forcing cleanup.");
-            synth.cancel();
-            cleanup();
-            if (onEnd) onEnd();
-        }, safetyDuration);
-    };
-
-    utterance.onend = () => {
-        cleanup();
-        if (onEnd) onEnd();
-    };
-
-    utterance.onerror = (err) => {
-        console.error("SpeechSynthesis error:", err);
-        cleanup();
-        if (onEnd) onEnd();
-    };
-    
-    // Wrap speak in a setTimeout to avoid Chrome SpeechSynthesis queue bug
-    setTimeout(() => {
-        synth.speak(utterance);
-        
-        // Fallback: If onstart is never fired (swallowed completely by browser), force cleanup after 4.5s
-        // This allows slow online natural voices (Microsoft Edge) to fetch audio without false triggers
-        safetyTimeout = setTimeout(() => {
-            if (!state.speaking) {
-                console.warn("🎙️ Speech onstart never fired. Swallowed by browser? Forcing cleanup.");
-                cleanup();
-                if (onEnd) onEnd();
-            }
-        }, 4500);
-    }, 100);
-}
-
-let micStream = null;
-let micAnalyser = null;
-let micSource = null;
-
-async function initBargeInAnalyser() {
-    try {
-        if (!audioCtx) {
-            const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-            audioCtx = new AudioContextClass();
-        }
-        if (audioCtx.state === 'suspended') {
-            await audioCtx.resume();
-        }
-        
-        micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        micSource = audioCtx.createMediaStreamSource(micStream);
-        micAnalyser = audioCtx.createAnalyser();
-        micAnalyser.fftSize = 256;
-        micSource.connect(micAnalyser);
-        
-        const bufferLength = micAnalyser.frequencyBinCount;
-        const dataArray = new Uint8Array(bufferLength);
-        
-        function checkVolume() {
-            if (!state.powerOn) return; // Stop checking if powered off
-            
-            if (state.speaking && micAnalyser) {
-                micAnalyser.getByteTimeDomainData(dataArray);
-                
-                let sum = 0;
-                for (let i = 0; i < bufferLength; i++) {
-                    const deviation = (dataArray[i] - 128) / 128;
-                    sum += deviation * deviation;
-                }
-                const rms = Math.sqrt(sum / bufferLength);
-                
-                // Volume threshold (0.12 requires firm speaking or clap close to mic)
-                const BARGE_IN_THRESHOLD = 0.12;
-                if (rms > BARGE_IN_THRESHOLD) {
-                    console.log("🎙️ Interruption detected! RMS:", rms);
-                    handleBargeIn();
-                }
-            }
-            requestAnimationFrame(checkVolume);
-        }
-        
-        checkVolume();
-    } catch(e) {
-        console.error("Failed to initialize barge-in analyzer:", e);
-    }
-}
-
-function handleBargeIn() {
-    // 1. Halt speech immediately
-    synth.cancel();
-    
-    // 2. Change expression to surprised
-    targetState = setEmotion("surprise", 0.8);
-    
-    // 3. Update transcript to show interruption
-    transcriptDelta("robot", " [interrupted]...");
-    botLine = null; // reset line boundary
-    
-    // 4. Force speech recognition to restart immediately
-    isSttProcessing = false;
-    state.speaking = false;
-    els.speakingDot?.classList.remove("active");
-    
-    if (sttRec) {
-        try { sttRec.stop(); } catch(e){}
-    }
-}
+// Local idle watchdog. Ultravox hangs up on silence by itself; this is the
+// belt-and-braces copy so our own state doesn't sit "online" afterwards.
+const IDLE_POWEROFF_MS = 180_000;
+let lastActivity = Date.now();
+function markActivity() { lastActivity = Date.now(); }
+setInterval(() => {
+  if (!state.powerOn || brainName !== "ultravox") return;
+  if (Date.now() - lastActivity < IDLE_POWEROFF_MS) return;
+  logAction(`idle ${Math.round(IDLE_POWEROFF_MS / 1000)}s — powering down to save call time`);
+  powerOff();
+}, 15_000);
 
 async function powerOn() {
-  if (ws || state.powerOn) return;
-  
-  // Initialize barge-in analyser
-  await initBargeInAnalyser();
-  
-  // Wipe all saved face embeddings and memories to start completely fresh from scratch
+  if (session || state.powerOn) return;
+
+  // Refuse to start a second brain. Two windows on this origin would otherwise
+  // each mint their own Ultravox call and bill twice for one robot.
+  const holder = brainLockHolder();
+  if (holder && holder !== CLIENT_ID) {
+    logAction("another window already owns the brain — not starting a second call");
+    setStatus("error", "brain already running in another window");
+    transcriptSet("bot", "(Another tab is already running the robot. Use that one, or power it off there first — two live calls would bill twice.)");
+    botLine = null;
+    return;
+  }
+  claimBrainLock();
+  markActivity();
+
+  // Start each session with a clean slate of faces: this is a demo robot that
+  // is meant to meet people fresh, not accumulate strangers across restarts.
   await peopleStore.clearAll();
   await faceEngine.refreshMatcher();
-  
-  // Reuse existing sessionId from sessionStorage if present (handles refreshes)
+
+  // Reuse an existing sessionId if present, so a page refresh keeps appending
+  // to the same conversation log instead of starting a new file.
   let sessionId = sessionStorage.getItem("robot_session_id");
   if (!sessionId) {
     const pad = (n) => String(n).padStart(2, "0");
@@ -948,160 +823,69 @@ async function powerOn() {
   await connect();
 }
 
+// Which brain the server says we may use. Fetched once at boot so a missing
+// Ultravox key skips straight to nvidia instead of burning a failed call.
+let serverMode = { mode: "auto", ultravox_configured: true, nvidia_configured: true };
+let forcedBrain = null;   // dashboard override: "ultravox" | "nvidia" | null
+
+async function loadServerMode() {
+  try {
+    const res = await fetch("/api/mode");
+    if (res.ok) serverMode = await res.json();
+    logAction(`brain policy: ${serverMode.mode}`
+      + (serverMode.ultravox_configured ? "" : " (no ultravox key)")
+      + (serverMode.nvidia_configured ? "" : " (no nvidia key)"));
+  } catch (e) {
+    console.warn("could not read /api/mode:", e);
+  }
+}
+
 async function connect() {
   const gen = ++sessionGen;
-  
-  // Clean up any existing WebSocket cleanly before starting a new connection
-  if (ws) {
-      try {
-          ws.onclose = null;
-          ws.close();
-      } catch(e){}
-      ws = null;
-  }
-  
   setStatus("connecting", "waking up…");
-  logAction(`connecting -> Backend`);
 
-  try {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const socket = new WebSocket(`${protocol}//${window.location.host}/ws?sessionId=${currentSessionId}&mode=${requestedMode}`);
-    ws = socket;
-    window.activeWebSocket = socket;
-    
-    socket.onopen = () => {
-        if (gen !== sessionGen) return;
-        retries = 0;
-        setStatus("online", "");
-        logAction("online — listening & watching");
-        setMedia(true, "Media ✓");
-    };
-    
-    socket.onmessage = async (event) => {
-        if (gen !== sessionGen) return;
-        const data = JSON.parse(event.data);
-        
-        if (data.type === 'init') {
-            if (data.mode === 'gemini_live') {
-                console.log("🧠 Switching to Gemini Live mode!");
-                try {
-                    socket.onclose = null; // Prevent reconnect loop
-                    socket.close();
-                } catch(e){} 
-                if (ws === socket) ws = null;
-                runGeminiLiveMode(data.apiKey, data.model, data.voice, gen);
-            } else if (data.mode === 'ultravox' || requestedMode === 'ultravox') {
-                console.log("🧠 Switching to Ultravox mode!");
-                try {
-                    socket.onclose = null; // Prevent reconnect loop
-                    socket.close();
-                } catch(e){} 
-                if (ws === socket) ws = null;
-                runUltravoxMode(gen);
-            } else {
-                console.log("🧠 Staying in Gemma 4 mode!");
-                sttRec = initSpeechRecognition(socket);
-                window.activeSpeechRecognition = sttRec;
-                if (sttRec && !state.muted) {
-                    try { sttRec.start(); } catch(e){}
-                    logAction("microphone hot");
-                }
-            }
-            return;
-        }
-        
-        if (data.type === 'response') {
-            if (data.emotion) {
-                const emotionMap = {
-                    "happiness": "happy",
-                    "sadness": "sad",
-                    "curiosity": "curious",
-                    "surprise": "surprised",
-                    "fear": "scared",
-                    "anger": "angry"
-                };
-                const mappedEmotion = emotionMap[data.emotion.toLowerCase()] || data.emotion;
-                setExpression(mappedEmotion);
-            }
-            
-            if (data.speech_text) {
-                transcriptDelta("robot", data.speech_text);
-                botLine = null; // Reset botLine so next response starts a new line
-                speak(
-                    data.speech_text, 
-                    data.prosody || {},
-                    () => { 
-                        state.speaking = true;
-                        els.speakingDot?.classList.add("active");
-                    },
-                    () => { 
-                        state.speaking = false;
-                        els.speakingDot?.classList.remove("active");
-                    }
-                );
-            }
-        }
-    };
-    
-    socket.onerror = (e) => {
-        if (gen !== sessionGen) return;
-        logAction(`link error`);
-    };
-    
-    socket.onclose = (e) => {
-        if (gen !== sessionGen) return;
-        if (ws === socket) ws = null;
-        maybeReconnect(e?.reason || "link closed");
-    };
-    
-  } catch (e) {
-    ws = null;
-    teardownMedia();
-    setStatus("error", `connect failed: ${e?.message || e}`);
-    logAction(`connect failed: ${e?.message || e}`);
-    return;
+  const want = forcedBrain || serverMode.mode || "auto";
+  const canUltravox = serverMode.ultravox_configured !== false;
+  const canNvidia = serverMode.nvidia_configured !== false;
+
+  if (want === "nvidia") {
+    if (!canNvidia) return brainUnavailable("NVIDIA_API_KEY is not configured");
+    return runNvidiaMode(gen);
   }
 
-  // Wipe all saved face embeddings and memories to start completely fresh from scratch
-  await peopleStore.clearAll();
-  await faceEngine.refreshMatcher();
+  if (!canUltravox) {
+    if (!canNvidia) return brainUnavailable("no brain configured — set ULTRAVOX_API_KEY or NVIDIA_API_KEY in .env");
+    return runNvidiaMode(gen, "no Ultravox key");
+  }
 
-  const knownNames = [];
-  const knownTxt = knownNames.length
-    ? `People you already know by face: ${knownNames.join(", ")}.`
-    : "You don't know anyone by face yet.";
-  
-  // Try to send boot context once connected (disabled to prevent double responses on startup)
-  /*
-  setTimeout(() => {
-    sendContext(
-      `(System boot complete. ${timeContext()} ${knownTxt} Say a short and warm "Hey!" or "Hey there!", matching the time of day, and wait for the user to respond.)`,
-      true
-    );
-  }, 1000);
-  */
+  // "auto" falls back to nvidia if the Ultravox call can't be created (an
+  // exhausted subscription is the usual cause); "ultravox" reports and stops.
+  await runUltravoxMode(gen, want === "auto" && canNvidia);
+}
+
+function brainUnavailable(reason) {
+  setStatus("error", reason);
+  logAction(reason);
+  transcriptSet("bot", `(${reason})`);
+  botLine = null;
 }
 
 function maybeReconnect(reason) {
   if (!state.powerOn) return;
-  
-  // Prevent reconnect loop if Gemini Live (WebRTC) connection fails
-  if (ws === null) {
-      console.error("🔌 Gemini Live connection failed:", reason);
-      logAction(`Gemini Live connection failed: ${reason}`);
-      setStatus("error", `Live API failed: ${reason}`);
-      teardownMedia();
-      return;
-  }
-  
+
+  // Every Ultravox reconnect mints a NEW billable call, so the generous retry
+  // budget that suits a plain websocket is the wrong shape here.
+  const budget = brainName === "ultravox" ? 2 : MAX_RETRIES;
+
   retries += 1;
-  if (retries > MAX_RETRIES) {
+  if (retries > budget) {
     teardownMedia();
+    releaseBrainLock();
     setStatus("error", `link lost: ${reason}`);
-    logAction(`brain gave up after ${MAX_RETRIES} retries: ${reason}`);
+    logAction(`brain gave up after ${budget} ${budget === 1 ? "retry" : "retries"}: ${reason}`);
     return;
   }
-  setStatus("connecting", `reconnecting (${retries}/${MAX_RETRIES})…`);
+  setStatus("connecting", `reconnecting (${retries}/${budget})…`);
   logAction(`brain link dropped (${reason}); reconnecting in ${RETRY_DELAY_MS / 1000}s`);
   teardownMedia();
   const gen = sessionGen;
@@ -1109,65 +893,101 @@ function maybeReconnect(reason) {
 }
 
 function teardownMedia() {
-  if (sttRec) {
-    try { sttRec.stop(); } catch(e){}
-    sttRec = null;
-  }
-  synth.cancel();
   state.speaking = false;
   els.speakingDot?.classList.remove("active");
+  currentVolume = 0;
+  publishSpeaking(true);
+  teardownNvidia();
 
-  // Clean up Gemini Live captures
-  if (mic) {
-    try { mic.stop(); } catch(e){}
-    mic = null;
-  }
-  
-  if (player && player._ctx) {
-      try { player._ctx.close(); } catch(e){}
-      player = null;
+  if (lipSyncTimer) {
+    clearInterval(lipSyncTimer);
+    lipSyncTimer = null;
   }
   if (player) {
-    try { player.stop(); } catch(e){}
+    // SpeakerPlayer owns its AudioContext; closing it releases the analyser
+    // graph, which otherwise leaks a context per reconnect until Chrome caps us.
+    try { player._ctx?.close(); } catch (e) {}
     player = null;
   }
-  if (frameTimer) {
-    clearInterval(frameTimer);
-    frameTimer = null;
+}
+
+/**
+ * Silence every possible audio source, now and for the next couple of seconds.
+ *
+ * Power Off used to leave the robot talking, and there are three separate
+ * reasons why, all of which need handling together:
+ *   1. joinCall() may still be in flight — the call then CONNECTS after power
+ *      off and starts playing, so leaving must target the session object we
+ *      kept a handle on, not just the current `session`.
+ *   2. Ultravox injects its own <audio> element; if leaveCall throws or races,
+ *      that element keeps playing the downlink.
+ *   3. Chrome's speechSynthesis (the NVIDIA brain) can resume a queued
+ *      utterance after a single cancel().
+ * Hence: kill it repeatedly on a short schedule instead of once.
+ */
+function silenceEverything() {
+  // Web Speech: stop listening AND stop talking. Chrome can resume a queued
+  // utterance after a single cancel(), which is why this runs on a schedule.
+  nvActive = false;
+  if (nvRec) {
+    try { nvRec.onend = null; nvRec.onresult = null; nvRec.onerror = null; } catch (e) {}
+    try { nvRec.abort(); } catch (e) {}
+    nvRec = null;
+  }
+  try { window.speechSynthesis.cancel(); } catch (e) {}
+
+  for (const s of [session, lastUvSession]) {
+    if (!s) continue;
+    try { s.leaveCall?.(); } catch (e) {}
+  }
+
+  for (const el of document.querySelectorAll("audio")) {
+    try {
+      el.pause();
+      el.muted = true;
+      el.srcObject?.getTracks?.().forEach((t) => t.stop());
+      el.srcObject = null;
+      el._lipSyncHooked = false;
+    } catch (e) { /* element already gone */ }
   }
 }
 
 function powerOff() {
   sessionGen++; // invalidate all in-flight callbacks
-  try { if (ws) ws.close(); } catch {}
-  ws = null;
+  // Clear this BEFORE any teardown: every restart guard reads it, and leaving
+  // it true during shutdown is what let the mic and the voice come back.
+  state.powerOn = false;
 
-  // Clean up AI session (Gemini or Ultravox)
-  try {
-      if (session) {
-          if (typeof session.leaveCall === 'function') session.leaveCall();
-          if (typeof session.close === 'function') session.close();
-      }
-  } catch(e){}
+  teardownNvidia();
+  silenceEverything();
   session = null;
+  window.activeUltravoxSession = null;
+  brainName = "none";
+  relay.publish("brain", { brain: "none" });
+
+  // Catch a call that was still connecting when Power Off landed: its <audio>
+  // element does not exist yet, so one sweep cannot possibly find it.
+  const gen = sessionGen;
+  for (const delay of [250, 800, 2000]) {
+    setTimeout(() => { if (gen === sessionGen) silenceEverything(); }, delay);
+  }
+
+  clearInterval(motionDriveTimer);
+  motionDriveTimer = null;
+  state.motion = "stand";
+  relay.publish("motion", { motion: "stand" });
 
   teardownMedia();
-  
-  // Clear the session storage on manual Power Off
+  releaseBrainLock();
+
+  // Clear the session id on a deliberate power-off so the next boot starts a
+  // fresh log; a refresh (which does not call this) keeps appending.
   sessionStorage.removeItem("robot_session_id");
   currentSessionId = null;
-  
+
   setStatus("offline", "");
   setMedia(false, "Media off");
   logAction("cognitive core shut down");
-
-  // Stop mic stream if active
-  if (micStream) {
-      try {
-          micStream.getTracks().forEach(track => track.stop());
-      } catch(e){}
-      micStream = null;
-  }
 }
 
 // ----------------------------------------------------------
@@ -1190,12 +1010,19 @@ if (exprBtns) {
 }
 els.muteBtn.addEventListener("click", () => {
   state.muted = !state.muted;
-  if (sttRec) {
-    if (state.muted) {
-        try { sttRec.stop(); } catch(e){}
-    } else {
-        try { sttRec.start(); } catch(e){}
+  // Each brain holds the mic differently: Ultravox owns the track over WebRTC
+  // (no local MediaStream to stop), while the NVIDIA brain owns a
+  // SpeechRecognition instance that has to be started and stopped.
+  try {
+    if (brainName === "ultravox") {
+      if (state.muted) session?.muteMic?.();
+      else session?.unmuteMic?.();
+    } else if (brainName === "nvidia") {
+      if (state.muted) { try { nvRec?.abort(); } catch (e) {} }
+      else if (!nvThinking) startNvRecognition(sessionGen);
     }
+  } catch (e) {
+    console.warn("mic toggle failed:", e);
   }
   els.muteBtn.textContent = state.muted ? "Unmute" : "Mute";
   els.muteBtn.classList.toggle("active", state.muted);
@@ -1209,8 +1036,14 @@ function sendText() {
   transcriptDelta("user", text);
   postLog("conversation", { role: "user", text });
   userLine = null;
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: 'text', text: text }));
+  if (brainName === "nvidia" && state.powerOn) {
+    nvHistory.push({ role: "user", content: text });
+    if (!nvThinking) nvTurn(sessionGen);
+  } else if (session) {
+    try { session.sendText(text); } catch (e) {
+      transcriptDelta("robot", `(couldn't send that — ${e?.message || e})`);
+      botLine = null;
+    }
   } else {
     transcriptDelta("robot", "(power me on first — the brain is offline)");
     botLine = null;
@@ -1303,7 +1136,13 @@ function tick() {
 
   drawWorld();
   drawOverlay();
-  drawRobotFace();
+  ledFace.render({
+    expression: state.expression,
+    speaking: state.speaking,
+    awake: state.powerOn,
+    listening: state.powerOn && !state.speaking && !state.muted,
+    level: currentVolume,
+  });
   renderHud();
   requestAnimationFrame(tick);
 }
@@ -1491,597 +1330,668 @@ state.expression = "neutral";
 requestAnimationFrame(tick);
 // Auto-start camera + face detection without needing Power On.
 bootCamera();
+// Learn which brains are available before the first Power On, so a missing key
+// is reported up front instead of as a failed call.
+loadServerMode();
+
+// Dashboard brain override — lets you force the NVIDIA brain without editing
+// .env, which is what you want when Ultravox quota dies mid-demo.
+relay.on("set_brain", (payload) => {
+  const want = payload?.brain === "ultravox" || payload?.brain === "nvidia" ? payload.brain : null;
+  forcedBrain = want;
+  logAction(`brain override → ${want || "auto"}`);
+  if (state.powerOn) {
+    powerOff();
+    setTimeout(powerOn, 600);
+  }
+});
+
+
 
 // ----------------------------------------------------------
-// LED dot-matrix robot face
+// Ultravox tool schema
+//
+// tools.js is written in the Gemini dialect (uppercase "OBJECT"/"STRING").
+// Ultravox validates against strict JSON Schema, so the types are lowercased
+// and the whole parameter object is handed over as one body parameter.
 // ----------------------------------------------------------
-// Per-expression target shape params.
-const EXPR_PARAMS = {
-  neutral:     { curve: 0.35, eyeCurve: 0.0,  eyeScale: 1.0,  base: 0.05, gazeX: 0.0,  gazeY: 0.0,  browH: 0.0, browA: 0.0, tilt: 0.0, aMouth: 0.0, aBrowH: 0.0, aEyeScale: 0.0, jitter: 1.0, intensity: 0.6, r: 52, g: 222, b: 244, browAlpha: 0.0 },
-  happy:       { curve: 1.0,  eyeCurve: 0.6,  eyeScale: 1.15, base: 0.12, gazeX: 0.0,  gazeY: 0.0,  browH: 0.0, browA: 0.0, tilt: 0.0, aMouth: 0.0, aBrowH: 0.0, aEyeScale: 0.0, jitter: 1.5, intensity: 1.0, r: 253, g: 167, b: 68, browAlpha: 0.0 },
-  curious:     { curve: 0.45, eyeCurve: 0.2,  eyeScale: 1.1,  base: 0.06, gazeX: 0.28, gazeY: 0.1,  browH: 0.2, browA: 0.0, tilt: 0.1, aMouth: 0.0, aBrowH: 0.2, aEyeScale: 0.0, jitter: 1.1, intensity: 0.7, r: 87, g: 219, b: 210, browAlpha: 1.0 },
-  thinking:    { curve: 0.1,  eyeCurve: -0.1, eyeScale: 0.9,  base: 0.03, gazeX: 0.36, gazeY: -0.2, browH: -0.1, browA: 0.1, tilt: -0.05, aMouth: 0.0, aBrowH: 0.0, aEyeScale: 0.0, jitter: 0.8, intensity: 0.5, r: 43, g: 212, b: 238, browAlpha: 0.0 },
-  surprised:   { curve: 0.1,  eyeCurve: 0.0,  eyeScale: 1.45, base: 0.55, gazeX: 0.0,  gazeY: 0.2,  browH: 0.5, browA: 0.1, tilt: 0.0, aMouth: 0.0, aBrowH: 0.0, aEyeScale: 0.0, jitter: 1.4, intensity: 1.0, r: 223, g: 210, b: 144, browAlpha: 1.0 },
-  sad:         { curve: -0.7, eyeCurve: -0.6, eyeScale: 0.95, base: 0.04, gazeX: 0.0,  gazeY: -0.3, browH: 0.0, browA: 0.0, tilt: 0.05, aMouth: 0.0, aBrowH: 0.0, aEyeScale: 0.0, jitter: 0.6, intensity: 0.3, r: 23, g: 159, b: 232, browAlpha: 0.0 },
-  love:        { curve: 0.85, eyeCurve: 0.7,  eyeScale: 1.05, base: 0.08, gazeX: 0.0,  gazeY: 0.0,  browH: 0.0, browA: 0.0, tilt: 0.0, aMouth: 0.0, aBrowH: 0.0, aEyeScale: 0.0, jitter: 1.0, intensity: 0.8, r: 246, g: 76, b: 161, browAlpha: 0.0 },
-  sleepy:      { curve: 0.2,  eyeCurve: 0.3,  eyeScale: 0.55, base: 0.03, gazeX: 0.0,  gazeY: -0.1, browH: 0.0, browA: 0.0, tilt: 0.0, aMouth: 0.0, aBrowH: 0.0, aEyeScale: 0.0, jitter: 0.3, intensity: 0.2, r: 25, g: 189, b: 230, browAlpha: 0.0 },
-  angry:       { curve: -0.2, eyeCurve: -0.4, eyeScale: 0.9,  base: 0.0,  gazeX: 0.0,  gazeY: 0.0,  browH: -0.3, browA: -0.4, tilt: 0.0, aMouth: 0.0, aBrowH: 0.0, aEyeScale: 0.0, jitter: 1.5, intensity: 1.0, r: 250, g: 56, b: 72, browAlpha: 1.0 },
-  confused:    { curve: 0.1,  eyeCurve: -0.1, eyeScale: 1.0,  base: 0.05, gazeX: -0.1, gazeY: 0.0,  browH: 0.0, browA: 0.0, tilt: 0.15, aMouth: -0.1, aBrowH: 0.4, aEyeScale: 0.1, jitter: 1.2, intensity: 0.7, r: 49, g: 219, b: 242, browAlpha: 1.0 },
-  cheeky:      { curve: 0.6,  eyeCurve: 0.4,  eyeScale: 0.95, base: 0.05, gazeX: 0.1,  gazeY: 0.0,  browH: 0.0, browA: 0.0, tilt: -0.1, aMouth: 0.4, aBrowH: 0.3, aEyeScale: -0.1, jitter: 1.1, intensity: 0.8, r: 234, g: 197, b: 87, browAlpha: 1.0 },
-  bored:       { curve: 0.1,  eyeCurve: 0.0,  eyeScale: 0.75, base: 0.0,  gazeX: 0.0,  gazeY: 0.0,  browH: 0.0, browA: 0.0, tilt: 0.0, aMouth: 0.0, aBrowH: 0.0, aEyeScale: 0.0, jitter: 0.2, intensity: 0.3, r: 55, g: 158, b: 190, browAlpha: 0.0 },
-  scared:      { curve: -0.3, eyeCurve: -0.1, eyeScale: 1.3,  base: 0.2,  gazeX: 0.0,  gazeY: -0.1, browH: 0.4, browA: 0.2, tilt: 0.0, aMouth: 0.0, aBrowH: 0.0, aEyeScale: 0.0, jitter: 3.0, intensity: 1.0, r: 53, g: 143, b: 233, browAlpha: 1.0 },
-};
-
-function spring(p, t, v, k, d) {
-  const f = (t - p) * k - v * d;
-  v += f;
-  p += v;
-  return { p, v };
-}
-
-function drawRobotFace() {
-  const canvas = els.robotFace;
-  if (!canvas) return;
-  const rect = canvas.getBoundingClientRect();
-  const cssW = Math.round(rect.width), cssH = Math.round(rect.height);
-  if (cssW < 2 || cssH < 2) return;
-  const dpr = window.devicePixelRatio || 1;
-  if (canvas.width !== cssW * dpr || canvas.height !== cssH * dpr) {
-    canvas.width = cssW * dpr;
-    canvas.height = cssH * dpr;
-  }
-  const ctx = canvas.getContext("2d");
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-  const W = cssW, H = cssH;
-  ctx.fillStyle = "#050505";
-  ctx.fillRect(0, 0, W, H);
-
-  const p = EXPR_PARAMS[state.expression] || EXPR_PARAMS.neutral;
-  const now = performance.now();
-  const asleep = !state.powerOn;
-  const listening = state.powerOn && !state.speaking && !state.muted && currentVolume > 0.02;
-
-  // Layered idle motion
-  const t = now / 1000;
-  const jit = asleep ? 0 : p.jitter;
-  const breath = Math.sin(t * 1.5) * 0.03 * jit;
-  const driftX = Math.sin(t * 0.8) * 0.08 * jit;
-  const driftY = Math.cos(t * 1.1) * 0.08 * jit;
-  
-  // Occasional saccades
-  if (!face.saccadeTime || now > face.saccadeTime) {
-    face.saccadeX = (Math.random() - 0.5) * 0.2 * jit;
-    face.saccadeY = (Math.random() - 0.5) * 0.2 * jit;
-    face.saccadeTime = now + 1000 + Math.random() * 3000;
-  }
-  // Smoothly blend out saccade over time
-  const sacProgress = Math.max(0, 1 - (now - (face.saccadeTime - 1000)) / 200);
-  const sacX = face.saccadeX * sacProgress;
-  const sacY = face.saccadeY * sacProgress;
-
-  const targetGazeX = p.gazeX + driftX + sacX;
-  const targetGazeY = p.gazeY + driftY + sacY;
-  const eyeScaleT = (asleep ? 0.9 : p.eyeScale) * (listening ? 1.08 : 1) + breath;
-
-  // Spring physics (critically damped-ish)
-  const kFast = 0.1, dFast = 0.4;
-  const kSlow = 0.05, dSlow = 0.3;
-
-  let res;
-  res = spring(face.curve, p.curve, face.vCurve, kFast, dFast); face.curve = res.p; face.vCurve = res.v;
-  res = spring(face.eyeCurve, p.eyeCurve, face.vEyeCurve, kFast, dFast); face.eyeCurve = res.p; face.vEyeCurve = res.v;
-  res = spring(face.eyeScale, eyeScaleT, face.vEyeScale, kSlow, dSlow); face.eyeScale = res.p; face.vEyeScale = res.v;
-  res = spring(face.gazeX, targetGazeX, face.vGazeX, kFast, dFast); face.gazeX = res.p; face.vGazeX = res.v;
-  res = spring(face.gazeY, targetGazeY, face.vGazeY, kFast, dFast); face.gazeY = res.p; face.vGazeY = res.v;
-  res = spring(face.browH, p.browH, face.vBrowH, kFast, dFast); face.browH = res.p; face.vBrowH = res.v;
-  res = spring(face.browA, p.browA, face.vBrowA, kFast, dFast); face.browA = res.p; face.vBrowA = res.v;
-  res = spring(face.tilt, p.tilt, face.vTilt, 0.08, 0.4); face.tilt = res.p; face.vTilt = res.v;
-  res = spring(face.aMouth, p.aMouth, face.vAMouth, kFast, dFast); face.aMouth = res.p; face.vAMouth = res.v;
-  res = spring(face.aEyeScale, p.aEyeScale, face.vAEyeScale, kFast, dFast); face.aEyeScale = res.p; face.vAEyeScale = res.v;
-  res = spring(face.aBrowH, p.aBrowH, face.vABrowH, kFast, dFast); face.aBrowH = res.p; face.vABrowH = res.v;
-
-  res = spring(face.intensity, p.intensity, face.vIntensity, kSlow, dSlow); face.intensity = res.p; face.vIntensity = res.v;
-  res = spring(face.r, p.r, face.vR, kSlow, dSlow); face.r = res.p; face.vR = res.v;
-  res = spring(face.g, p.g, face.vG, kSlow, dSlow); face.g = res.p; face.vG = res.v;
-  res = spring(face.b, p.b, face.vB, kSlow, dSlow); face.b = res.p; face.vB = res.v;
-  res = spring(face.browAlpha, p.browAlpha, face.vBrowAlpha, kFast, dFast); face.browAlpha = res.p; face.vBrowAlpha = res.v;
-
-  if (!asleep && now > face.nextBlink) {
-    face.blinkUntil = now + 110 + (Math.random() < 0.1 ? 100 : 0); // occasionally longer blink
-    face.nextBlink = now + 2600 + Math.random() * 3600;
-  }
-  const eyeOpenT = asleep ? 0.12 : (now < face.blinkUntil ? (Math.random() < 0.2 ? 0.3 : 0.06) : 1);
-  res = spring(face.eyeOpen, eyeOpenT, face.vEyeOpen, 0.4, 0.5); face.eyeOpen = res.p; face.vEyeOpen = res.v;
-
-  const level = state.speaking ? (Math.sin(performance.now() / 70) * 0.25 + 0.25) : 0;
-  const mouthT = asleep ? 0 : Math.max(p.base, level);
-  res = spring(face.mouthOpen, mouthT, face.vMouthOpen, 0.3, 0.6); face.mouthOpen = res.p; face.vMouthOpen = res.v;
-
-  // ---- dynamic overrides ----
-  let dynamicEyeScale = face.eyeScale;
-  if (state.expression === "love") {
-    const beat = (now % 1000) / 1000; 
-    if (beat < 0.15) {
-      dynamicEyeScale += Math.sin(beat / 0.15 * Math.PI) * 0.15;
-    } else if (beat > 0.2 && beat < 0.35) {
-      dynamicEyeScale += Math.sin((beat - 0.2) / 0.15 * Math.PI) * 0.1;
+function toJsonSchema(node) {
+  if (Array.isArray(node)) return node.map(toJsonSchema);
+  if (!node || typeof node !== "object") return node;
+  const out = {};
+  for (const [key, value] of Object.entries(node)) {
+    if (key === "type" && typeof value === "string") {
+      out.type = value.toLowerCase();
+    } else if (key === "properties" && value && typeof value === "object") {
+      out.properties = Object.fromEntries(
+        Object.entries(value).map(([k, v]) => [k, toJsonSchema(v)])
+      );
+    } else if (key === "items") {
+      out.items = toJsonSchema(value);
+    } else {
+      out[key] = value; // enum / description / required pass through unchanged
     }
   }
-
-  let eyeRollX = 0, eyeRollY = 0;
-  if (state.expression === "bored") {
-    const roll = (now % 4000) / 4000; // 4 second loop
-    if (roll < 0.15) {
-      const p = roll / 0.15;
-      eyeRollX = -0.8 * p;
-      eyeRollY = -0.8 * p;
-    } else if (roll < 0.4) {
-      const p = (roll - 0.15) / 0.25;
-      eyeRollX = -0.8 + 1.6 * p; 
-      eyeRollY = -0.8 - 0.2 * Math.sin(p * Math.PI); 
-    } else if (roll < 0.5) {
-      const p = (roll - 0.4) / 0.1;
-      eyeRollX = 0.8 * (1 - p);
-      eyeRollY = -0.8 * (1 - p);
-    }
-  }
-
-  // ---- geometry ----
-  const TAU = Math.PI * 2;
-  const u = Math.min(W, H);
-  const cx = W / 2, cy = H / 2;
-  
-  // Apply Tilt globally
-  ctx.save();
-  ctx.translate(cx, cy);
-  ctx.rotate(face.tilt);
-  ctx.translate(-cx, -cy);
-
-  const eyeDX = u * 0.2;
-  const eyeY = cy - u * 0.12 + (face.gazeY + eyeRollY) * u * 0.05;
-  const gazePx = (face.gazeX + eyeRollX) * u * 0.04;
-  const mouthY = cy + u * 0.16, mw = u * 0.24;
-
-  const baseIntensity = Math.max(0.1, Math.min(1.0, face.intensity));
-  
-  const rC = Math.max(0, Math.min(255, Math.round(face.r)));
-  const gC = Math.max(0, Math.min(255, Math.round(face.g)));
-  const bC = Math.max(0, Math.min(255, Math.round(face.b)));
-  
-  const rgbStr = `${rC}, ${gC}, ${bC}`;
-  
-  // Pulse glow intensity with the breathing sine wave
-  const pulse = 1.0 + breath * 2.0; 
-  const finalAlpha = Math.min(1, baseIntensity * pulse);
-
-  // --- Matrix Dot Grid Mode ---
-  const eyeLit = (px, py, side) => {
-    const scale = dynamicEyeScale + (side > 0 ? face.aEyeScale : -face.aEyeScale);
-    const eyeRx = u * 0.115 * scale;
-    const eyeRy = u * 0.125 * scale * Math.max(0.08, face.eyeOpen);
-    const ecx = cx + side * eyeDX + gazePx;
-    const X = px - ecx, Y = py - eyeY;
-    
-    if (state.expression === "love") {
-      // Heart shape equation: (x^2 + y^2 - 1)^3 - x^2 * y^3 <= 0
-      let nx = X / (u * 0.115 * scale) * 1.25;
-      let ny = -Y / (u * 0.115 * scale) * 1.25 + 0.2; // canvas Y is inverted, shift up slightly
-      let eq = Math.pow(nx*nx + ny*ny - 1, 3) - nx*nx * ny*ny*ny;
-      return eq <= 0;
-    }
-
-    if ((X / eyeRx) ** 2 + (Y / eyeRy) ** 2 > 1) return false;
-    
-    if (Math.abs(face.eyeCurve) > 0.05 && face.eyeOpen > 0.4) {
-      const off = face.eyeCurve * eyeRy * 1.1; 
-      if ((X / eyeRx) ** 2 + ((Y - off) / eyeRy) ** 2 <= 1) return false;
-    }
-    return true;
-  };
-
-    const browLit = (px, py, side) => {
-      if (face.eyeOpen < 0.2 || face.browAlpha < 0.01) return false;
-      const h = face.browH + (side > 0 ? face.aBrowH : -face.aBrowH);
-      const browY = eyeY - u * 0.15 - h * u * 0.1;
-      const ecx = cx + side * eyeDX + gazePx;
-      const X = px - ecx, Y = py - browY;
-      const ang = side * face.browA;
-      const rX = X * Math.cos(-ang) - Y * Math.sin(-ang);
-      const rY = X * Math.sin(-ang) + Y * Math.cos(-ang);
-      
-      if (Math.abs(rX) < u * 0.12 && Math.abs(rY) < u * 0.015) return true;
-      return false;
-    };
-
-    const mouthLit = (px, py) => {
-      const X = px - cx;
-      if (Math.abs(X) > mw) return false;
-      const t = X / mw; // -1 to 1
-      const asymOffset = t * face.aMouth * (u * 0.05); 
-      const yc = mouthY + face.curve * (u * 0.075) * (1 - t * t) - asymOffset;
-      const taper = Math.sqrt(Math.max(0, 1 - t * t));
-      const half = (u * 0.017 + face.mouthOpen * u * 0.1) * (0.4 + 0.6 * taper);
-      return Math.abs(py - yc) <= half;
-    };
-
-    const cell = Math.max(6, Math.round(u / 45)); 
-    const rDim = cell * 0.14, rLit = cell * 0.45;
-    const lit = [];
-    
-    ctx.fillStyle = `rgba(${rgbStr}, ${0.05 * finalAlpha})`;
-    for (let py = 0; py < H; py += cell) {
-      for (let px = 0; px < W; px += cell) {
-        if (eyeLit(px, py, -1) || eyeLit(px, py, 1) || mouthLit(px, py) || browLit(px, py, -1) || browLit(px, py, 1)) {
-          lit.push(px, py);
-        } else {
-          ctx.beginPath();
-          ctx.arc(px, py, rDim, 0, TAU);
-          ctx.fill();
-        }
-      }
-    }
-    
-  ctx.shadowColor = `rgba(${rgbStr}, ${finalAlpha})`;
-  ctx.shadowBlur = cell * 0.75;
-  ctx.fillStyle = `rgba(${rgbStr}, ${finalAlpha})`;
-  for (let i = 0; i < lit.length; i += 2) {
-    ctx.beginPath();
-    ctx.arc(lit[i], lit[i+1], rLit, 0, TAU);
-    ctx.fill();
-  }
-  ctx.shadowBlur = 0;
-  ctx.restore();
-}
-
-async function runGeminiLiveMode(apiKey, modelName, voiceName, gen) {
-  player = new SpeakerPlayer({
-    onSpeaking: (active) => {
-      state.speaking = active;
-      els.speakingDot?.classList.toggle("active", active);
-    },
-  });
-  await player.resume();
-
-  mic = new MicCapture({
-    onChunk: (bytes) => {
-      if (gen !== sessionGen || !session) return;
-      try {
-        session.sendRealtimeInput({
-          audio: { data: b64FromBytes(bytes), mimeType: `audio/pcm;rate=${SEND_SAMPLE_RATE}` },
-        });
-      } catch {}
-    },
-    onLevel: (rms) => {
-      currentVolume = rms;
-    },
-  });
-
-  let micOk = true;
-  try {
-    await mic.start();
-    mic.setMuted(state.muted);
-  } catch (e) {
-    micOk = false;
-    logAction(`mic unavailable — ${e.name || e} (text chat still works)`);
-  }
-  const camOk = !!camStream;
-  setMedia(micOk && camOk, micOk && camOk ? "Media ✓" : micOk ? "No camera" : camOk ? "No mic" : "No media");
-  if (micOk) logAction(`microphone hot · ${mic.label()} · echo-cancelled (barge-in enabled)`);
-
-  ai = new GoogleGenAI({ apiKey: apiKey, httpOptions: { apiVersion: "v1beta" } });
-  logAction(`connecting -> ${modelName} · voice ${voiceName}`);
-
-  try {
-    session = await ai.live.connect({
-      model: modelName,
-      config: {
-        responseModalities: [Modality.AUDIO],
-        speechConfig: {
-          voiceConfig: { prebuiltVoiceConfig: { voiceName: voiceName } },
-        },
-        systemInstruction: SYSTEM_PROMPT,
-        tools: buildTools(),
-        inputAudioTranscription: {},
-        outputAudioTranscription: {},
-      },
-      callbacks: {
-        onopen: async () => {
-          if (gen !== sessionGen) return;
-          retries = 0;
-          setStatus("online", "");
-          logAction("online — listening & watching");
-          
-          // Seed session memory from python backend log cache if present
-          try {
-              const res = await fetch(`/api/memory?sessionId=${currentSessionId}`);
-              const data = await res.json();
-              if (data.turns && data.turns.length > 0) {
-                  console.log(`🧠 Seeding Gemini Live session memory with ${data.turns.length} turns`);
-                  session.sendClientContent({
-                      turns: data.turns,
-                      turnComplete: false
-                  });
-                  logAction(`reloaded ${data.turns.length} conversation context turns`);
-              }
-          } catch (e) {
-              console.warn("Failed to reload session memory:", e);
-          }
-        },
-        onmessage: (msg) => {
-          if (gen !== sessionGen) return;
-          handleServerMessage(msg);
-        },
-        onerror: (e) => {
-          if (gen !== sessionGen) return;
-          logAction(`link error: ${e?.message || e}`);
-        },
-        onclose: (e) => {
-          if (gen !== sessionGen) return;
-          session = null;
-          maybeReconnect(e?.reason || "link closed");
-        },
-      },
-    });
-  } catch (e) {
-    session = null;
-    teardownMedia();
-    setStatus("error", `connect failed: ${e?.message || e}`);
-    logAction(`connect failed: ${e?.message || e}`);
-    return;
-  }
-
-  if (gen !== sessionGen) return;
-
-  if (camOk) {
-    startFrameUpload(gen);
-    logAction(`camera stream: native fps on screen · ${MODEL_FRAME_FPS} fps to the model`);
-    if (faceEngine.ready && !faceEngine._timer) faceEngine.start(els.cameraFeed);
-  }
-}
-
-function handleServerMessage(msg) {
-  if (msg.data) player?.play(bytesFromB64(msg.data));
-
-  const tc = msg.toolCall;
-  if (tc?.functionCalls?.length) {
-    Promise.all(tc.functionCalls.map(async (fc) => ({
-      id: fc.id,
-      name: fc.name,
-      response: {
-        result: UI_TOOLS.has(fc.name)
-          ? executeUiTool(fc.name, fc.args || {})
-          : PEOPLE_TOOLS.has(fc.name)
-          ? await executePeopleTool(fc.name, fc.args || {})
-          : GESTURE_TOOLS.has(fc.name)
-          ? await executeGesture(fc.args || {})
-          : robot.execute(fc.name, fc.args || {}),
-      },
-    }))).then((functionResponses) => {
-      try { session?.sendToolResponse({ functionResponses }); } catch {}
-    });
-  }
-
-  const sc = msg.serverContent;
-  if (sc) {
-    if (sc.inputTranscription?.text) transcriptDelta("user", sc.inputTranscription.text);
-    if (sc.outputTranscription?.text) transcriptDelta("robot", sc.outputTranscription.text);
-    if (sc.interrupted) {
-      player?.interrupt();
-      logAction("interrupted — user barge-in");
-      postLog("action", { type: "interrupt", message: "User barge-in interrupted playback" });
-    }
-    if (sc.turnComplete) {
-      if (userLine && userLine.textContent) {
-        postLog("conversation", { role: "user", text: userLine.textContent });
-      }
-      if (botLine && botLine.textContent) {
-        postLog("conversation", { role: "robot", text: botLine.textContent });
-      }
-      userLine = null;
-      botLine = null;
-    }
-  }
+  return out;
 }
 
 function getUltravoxTools() {
-    if (typeof buildTools !== 'function') return [];
-    
-    // Fixie uses strict JSON Schema. Gemini uses uppercase types ("OBJECT", "STRING").
-    function fixSchemaTypes(obj) {
-        if (!obj || typeof obj !== 'object') return obj;
-        if (Array.isArray(obj)) return obj.map(fixSchemaTypes);
-        const res = {};
-        for (const [k, v] of Object.entries(obj)) {
-            if (k === 'type' && typeof v === 'string') {
-                res[k] = v.toLowerCase();
-            } else {
-                res[k] = fixSchemaTypes(v);
-            }
-        }
-        return res;
-    }
+  return buildTools()[0].functionDeclarations.map((t) => {
+    const schema = toJsonSchema(t.parameters || { type: "object", properties: {} });
+    const hasParams = schema.properties && Object.keys(schema.properties).length > 0;
 
-    const geminiTools = buildTools()[0].functionDeclarations;
-    return geminiTools.map(t => {
-        const dynamicParameters = [];
-        if (t.parameters && t.parameters.properties) {
-            for (const [pName, pSchema] of Object.entries(t.parameters.properties)) {
-                dynamicParameters.push({
-                    name: pName,
-                    location: "PARAMETER_LOCATION_BODY",
-                    schema: fixSchemaTypes(JSON.parse(JSON.stringify(pSchema))),
-                    required: t.parameters.required ? t.parameters.required.includes(pName) : false
-                });
-            }
-        }
-        return {
-            temporaryTool: {
-                modelToolName: t.name,
-                description: t.description,
-                dynamicParameters: dynamicParameters,
-                client: {}
-            }
-        };
-    });
+    return {
+      temporaryTool: {
+        modelToolName: t.name,
+        description: t.description,
+        // A no-arg tool (stop_motion, stop_gesture) must not declare a required
+        // parameter — an empty-object schema marked required is rejected, and
+        // that takes every tool in the batch down with it.
+        ...(hasParams ? {
+          dynamicParameters: [
+            { name: "args", location: "PARAMETER_LOCATION_BODY", schema, required: true },
+          ],
+        } : {}),
+        client: {},
+      },
+    };
+  });
 }
 
-async function runUltravoxMode(gen) {
-  // We use SpeakerPlayer just for its AnalyserNode (lip-sync visualization)
-  player = new SpeakerPlayer({
-    onSpeaking: (active) => {
-      // Not strictly needed as Ultravox handles playback, but good for cleanup
-    },
-  });
+// Guards against re-writing the same settled turn to the conversation log on
+// every transcript revision.
+let lastLoggedTranscript = "";
+
+async function runUltravoxMode(gen, allowFallback = false) {
+  brainName = "ultravox";
+  // SpeakerPlayer is used purely for its AudioContext + AnalyserNode: Ultravox
+  // plays the audio itself through its own <audio> element, and we tap that
+  // stream to get a real speech level for lip-sync.
+  player = new SpeakerPlayer({ onSpeaking: () => {} });
   await player.resume();
 
-  // Create an UltravoxSession
   const uvSession = new UltravoxSession();
-  session = uvSession; // store globally so powerOff() can clean it up
-  
-  // Register tools
-  const allTools = typeof buildTools === 'function' ? buildTools()[0].functionDeclarations : [];
+  session = uvSession;
+  lastUvSession = uvSession;
+  window.activeUltravoxSession = uvSession;
+
+  // ---- Tool dispatch: one handler per declared tool, four destinations ----
+  const allTools = buildTools()[0].functionDeclarations;
   for (const t of allTools) {
-      uvSession.registerToolImplementation(t.name, async (args) => {
-          let parsedArgs = args;
-          if (typeof parsedArgs === 'string') {
-              try { parsedArgs = JSON.parse(parsedArgs); } catch(e) { parsedArgs = {}; }
-          }
-          parsedArgs = parsedArgs || {};
-          let result;
-          if (UI_TOOLS.has(t.name)) result = executeUiTool(t.name, parsedArgs);
-          else if (PEOPLE_TOOLS.has(t.name)) result = await executePeopleTool(t.name, parsedArgs);
-          else if (GESTURE_TOOLS.has(t.name)) result = await executeGesture(parsedArgs);
-          else result = robot.execute(t.name, parsedArgs);
-          
-          if (typeof result !== 'string') {
-              try { result = JSON.stringify(result); } catch(e) { result = "success"; }
-          }
-          return result;
-      });
+    uvSession.registerToolImplementation(t.name, async (args) => {
+      let parsedArgs = args;
+      if (typeof parsedArgs === "string") {
+        try { parsedArgs = JSON.parse(parsedArgs); } catch (e) { parsedArgs = {}; }
+      }
+      parsedArgs = parsedArgs || {};
+      // getUltravoxTools() declares a single body parameter named "args", so
+      // the model hands the real arguments back nested one level down.
+      if (parsedArgs.args) parsedArgs = parsedArgs.args;
+
+      let result;
+      try {
+        if (UI_TOOLS.has(t.name)) result = executeUiTool(t.name, parsedArgs);
+        else if (BODY_TOOLS.has(t.name)) result = executeBodyTool(t.name, parsedArgs);
+        else if (PEOPLE_TOOLS.has(t.name)) result = await executePeopleTool(t.name, parsedArgs);
+        else result = robot.execute(t.name, parsedArgs);
+      } catch (e) {
+        // A throwing tool would stall the turn; report it as data instead.
+        console.error(`tool ${t.name} threw:`, e);
+        result = { status: "error", reason: String(e?.message || e) };
+      }
+
+      // Ultravox expects a string back from a client tool; handing it a raw
+      // object loses the result and can stall the turn.
+      return typeof result === "string" ? result : JSON.stringify(result ?? { status: "ok" });
+    });
   }
-  
-  // Track status
-  uvSession.addEventListener("status", (e) => {
-      if (gen !== sessionGen) return;
-      if (uvSession.status === "connected") {
-          setStatus("online", "Ultravox Live");
-          logAction("online — listening (Ultravox audio-only mode)");
-          setMedia(true, "Audio Only");
-      } else if (uvSession.status === "disconnected") {
-          maybeReconnect("Ultravox session disconnected");
+
+  // ---- Connection status ----
+  // The SDK's statuses are disconnected | disconnecting | connecting | idle |
+  // listening | thinking | speaking. There is NO "connected" — the old check
+  // for it never matched, so the robot sat on "Connecting…" for the whole call,
+  // lip-sync was never hooked and the retry counter never reset.
+  const LIVE_STATES = new Set(["idle", "listening", "thinking", "speaking"]);
+  let uvLive = false;
+
+  uvSession.addEventListener("status", () => {
+    if (gen !== sessionGen) return;
+    const s = uvSession.status;
+
+    if (LIVE_STATES.has(s)) {
+      if (!uvLive) {
+        uvLive = true;
+        retries = 0;
+        logAction("online — listening (Ultravox realtime voice)");
+        setMedia(true, camStream ? "Voice + camera" : "Voice only");
+        relay.publish("brain", { brain: "ultravox" });
+        hookLipSync(uvSession);
       }
-  });
-  
-  // Track transcription
-  uvSession.addEventListener("transcripts", (e) => {
-      if (gen !== sessionGen) return;
-      const transcripts = uvSession.transcripts;
-      if (!transcripts) return;
-      
-      els.transcript.innerHTML = ""; // Rebuild to prevent flooding and overlapping text
-      let lastRole = null;
-      let lastText = "";
-      
-      for (const t of transcripts) {
-          const role = t.speaker === "user" ? "user" : "bot";
-          const div = document.createElement("div");
-          div.className = `line ${role}`;
-          const b = document.createElement("b");
-          b.textContent = role === "user" ? "You: " : "Robot: ";
-          div.appendChild(b);
-          const span = document.createElement("span");
-          span.textContent = t.text;
-          div.appendChild(span);
-          els.transcript.appendChild(div);
-          
-          lastRole = role;
-          lastText = t.text;
+      setStatus("online",
+        s === "speaking" ? "Speaking" : s === "thinking" ? "Thinking" : "Ultravox Live");
+
+      // Taking the speaking flag straight from the SDK is more reliable than
+      // thresholding the analyser, and it drives the mouth on both faces.
+      const speaking = s === "speaking";
+      if (speaking !== state.speaking) {
+        state.speaking = speaking;
+        els.speakingDot?.classList.toggle("active", speaking);
+        publishSpeaking(true);
       }
-      els.transcript.scrollTop = els.transcript.scrollHeight;
-      
-      if (lastRole) {
-          relay.publish("transcript", { role: lastRole, text: lastText, isNew: false });
-      }
-  });
-  
-  // Handle audio attachment for lip-sync
-  uvSession.addEventListener("status", (e) => {
-      if (uvSession.status === "connected") {
-          // Ultravox creates an <audio> element to play back the WebRTC audio.
-          // Wait briefly for it to be added to DOM if it does so, or fetch it.
-          // In some client SDK versions, we must attach the stream or it attaches itself.
-          // Let's hook into window.audioContext to route its track if we can,
-          // but we can also just let player.getLevel() fall back to 0 if we can't easily intercept it here.
-          // For a robust lip-sync, we need to create a MediaStreamAudioSourceNode from the remote stream.
-          
-          setTimeout(() => {
-              const audioEls = document.querySelectorAll('audio');
-              for (const el of audioEls) {
-                  if (el.srcObject && el.srcObject.getAudioTracks().length > 0 && !el._lipSyncHooked) {
-                      try {
-                          el._lipSyncHooked = true;
-                          // Use createMediaStreamSource instead of MediaElementSource to preserve browser AEC
-                          // This fixes the 'voice identification not accurate' issue where mic hears the robot.
-                          const srcNode = player._ctx.createMediaStreamSource(el.srcObject);
-                          srcNode.connect(player._analyser);
-                          // Do NOT connect to destination; let the native <audio> element play it for AEC.
-                          
-                          // Track speaking state
-                          const lipSyncInterval = setInterval(() => {
-                              if (!session || session !== uvSession) {
-                                  clearInterval(lipSyncInterval);
-                                  return;
-                              }
-                              if (player && player.getLevel() > 0.05) {
-                                  state.speaking = true;
-                                  els.speakingDot?.classList.add("active");
-                              } else {
-                                  state.speaking = false;
-                                  els.speakingDot?.classList.remove("active");
-                              }
-                          }, 100);
-                          
-                      } catch(err) {
-                          console.warn("Could not hook Ultravox audio element for lip-sync:", err);
-                      }
-                  }
-              }
-          }, 1000);
-      }
+      // Any real turn counts as activity for the idle watchdog.
+      if (s === "listening" || s === "thinking") markActivity();
+    } else if (s === "disconnected") {
+      uvLive = false;
+      maybeReconnect("Ultravox session disconnected");
+    }
   });
 
-  logAction(`connecting -> Ultravox (creating call)`);
-  
-  try {
-      // 1. Create a Call via our local backend API proxy to avoid CORS
-      const response = await fetch("/api/ultravox", {
-          method: "POST",
-          headers: {
-              "Content-Type": "application/json"
-          },
-          body: JSON.stringify({
-              systemPrompt: SYSTEM_PROMPT,
-              model: "fixie-ai/ultravox",
-              selectedTools: getUltravoxTools()
-          })
-      });
-      
-      if (!response.ok) {
-          const errData = await response.json();
-          throw new Error(errData.error || response.statusText);
+  // ---- Transcripts ----
+  uvSession.addEventListener("transcripts", () => {
+    if (gen !== sessionGen) return;
+    const transcripts = uvSession.transcripts;
+    if (!transcripts) return;
+
+    // Rebuilt rather than appended: Ultravox revises the in-flight entry in
+    // place as recognition firms up, so appending would duplicate text.
+    els.transcript.innerHTML = "";
+    let lastRole = null, lastText = "", lastUserText = "";
+
+    for (const t of transcripts) {
+      const role = t.speaker === "user" ? "user" : "bot";
+      const div = document.createElement("div");
+      div.className = `line ${role}`;
+      const b = document.createElement("b");
+      b.textContent = role === "user" ? "You: " : "Robot: ";
+      div.appendChild(b);
+      const span = document.createElement("span");
+      span.textContent = t.text;
+      div.appendChild(span);
+      els.transcript.appendChild(div);
+
+      lastRole = role;
+      lastText = t.text;
+      if (role === "user") lastUserText = t.text;
+    }
+    els.transcript.scrollTop = els.transcript.scrollHeight;
+
+    if (lastUserText) markActivity();   // keeps the idle watchdog at bay
+
+    if (lastRole) {
+      relay.publish("transcript", { role: lastRole, text: lastText, isNew: false });
+      // Drive the face off the words as they arrive, so the expression lands
+      // with the sentence instead of trailing it.
+      if (lastRole === "bot") autoExpressFromSpeech(lastText);
+      else autoExpressFromUser(lastText);
+      // Persist only settled turns; the in-flight one keeps being revised.
+      const settled = transcripts.filter((t) => t.isFinal);
+      const newest = settled[settled.length - 1];
+      if (newest && newest.text !== lastLoggedTranscript) {
+        lastLoggedTranscript = newest.text;
+        postLog("conversation", {
+          role: newest.speaker === "user" ? "user" : "robot",
+          text: newest.text,
+        });
       }
-      
-      const callData = await response.json();
-      const joinUrl = callData.joinUrl;
-      
-      // 2. Join the call using ultravox-client
-      await uvSession.joinCall(joinUrl);
-      
+    }
+  });
+
+  logAction("connecting -> Ultravox (creating call)");
+
+  try {
+    // The API key never reaches the browser: our FastAPI backend mints the
+    // call server-side and returns only the single-use joinUrl.
+    const response = await fetch("/api/ultravox", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        systemPrompt: SYSTEM_PROMPT,
+        model: ULTRAVOX_MODEL,
+        voice: VOICE_NAME,
+        selectedTools: getUltravoxTools(),
+      }),
+    });
+
+    if (!response.ok) {
+      const errData = await response.json().catch(() => ({}));
+      // 429 is our own quota guard, not Ultravox rejecting us. Falling back to
+      // the other brain here would be wrong — the right answer is "wait".
+      if (response.status === 429) {
+        session = null;
+        window.activeUltravoxSession = null;
+        teardownMedia();
+        releaseBrainLock();
+        setStatus("offline", "");
+        logAction(`quota guard: ${errData.error || "call minted too recently"}`);
+        transcriptSet("bot", `(${errData.error || "A call was just created — wait a few seconds before powering on again."})`);
+        botLine = null;
+        return;
+      }
+      throw new Error(errData.error || response.statusText);
+    }
+
+    const callData = await response.json();
+    if (!callData.joinUrl) throw new Error("backend returned no joinUrl");
+    if (gen !== sessionGen) return;   // powered off while the call was minting
+
+    await uvSession.joinCall(callData.joinUrl);
+
+    // Power Off can land while joinCall is in flight. Without this the call
+    // finishes connecting to a session nobody wants and starts talking.
+    if (gen !== sessionGen) {
+      try { uvSession.leaveCall?.(); } catch (e) {}
+      silenceEverything();
+      return;
+    }
+    if (state.muted) { try { uvSession.muteMic(); } catch (e) {} }
   } catch (e) {
-      session = null;
-      teardownMedia();
-      setStatus("error", `Ultravox failed: ${e?.message || e}`);
-      logAction(`Ultravox connect failed: ${e?.message || e}`);
+    session = null;
+    window.activeUltravoxSession = null;
+    teardownMedia();
+    const reason = String(e?.message || e);
+    logAction(`Ultravox unavailable: ${reason}`);
+
+    // An exhausted subscription is the common case ("Set up your subscription
+    // to make more calls"), and it reads identically to a broken key. Rather
+    // than leaving the robot mute, hand over to the NVIDIA brain — but SAY so,
+    // both in the log and on screen, so nobody debugs the wrong pipeline.
+    const quota = /subscription|quota|billing|limit|payment/i.test(reason);
+    if (allowFallback && gen === sessionGen) {
+      const why = quota ? "Ultravox out of quota" : "Ultravox unreachable";
+      transcriptSet("bot", `(${why} — switching to the NVIDIA brain. Slightly slower, everything else works.)`);
+      botLine = null;
+      return runNvidiaMode(gen, why);
+    }
+
+    setStatus("error", reason);
+    transcriptSet("bot", quota
+      ? `(Ultravox says the subscription is out of calls. Set ROBOT_MODE=nvidia in .env to use the NVIDIA brain instead, or renew the plan.)`
+      : `(voice brain unavailable — ${reason}. Check ULTRAVOX_API_KEY in .env, then power on again.)`);
+    botLine = null;
   }
+}
+
+// Ultravox injects its own <audio> element for the WebRTC downlink. Tapping
+// that stream (rather than the element) keeps the browser's echo cancellation
+// intact — routing it through a MediaElementSource made the mic hear the robot
+// and wrecked speaker identification.
+let lipSyncTimer = null;
+function hookLipSync(uvSession) {
+  setTimeout(() => {
+    if (session !== uvSession || !player?._ctx) return;
+    for (const el of document.querySelectorAll("audio")) {
+      if (!el.srcObject || el._lipSyncHooked) continue;
+      if (!el.srcObject.getAudioTracks?.().length) continue;
+      try {
+        el._lipSyncHooked = true;
+        const srcNode = player._ctx.createMediaStreamSource(el.srcObject);
+        srcNode.connect(player._analyser);
+        // Deliberately NOT connected to destination — the <audio> element is
+        // still doing the playback, and doubling it would echo.
+      } catch (err) {
+        console.warn("Could not hook Ultravox audio for lip-sync:", err);
+      }
+    }
+
+    clearInterval(lipSyncTimer);
+    lipSyncTimer = setInterval(() => {
+      if (session !== uvSession) {
+        clearInterval(lipSyncTimer);
+        lipSyncTimer = null;
+        return;
+      }
+      const level = player?.getLevel?.() ?? 0;
+      currentVolume = level;
+      const speaking = level > 0.05;
+      if (speaking !== state.speaking) {
+        state.speaking = speaking;
+        els.speakingDot?.classList.toggle("active", speaking);
+        publishSpeaking(true);
+      } else if (speaking) {
+        publishSpeaking();      // keep the simulator's mouth moving in step
+      }
+    }, 60);
+  }, 900);
+}
+
+// ============================================================
+// NVIDIA voice brain — the fallback that needs no Ultravox quota.
+//
+// browser SpeechRecognition -> /api/chat (NVIDIA, with tool calling)
+//   -> tools run through the SAME dispatch as Ultravox
+//   -> browser speechSynthesis
+//
+// Turn-based rather than realtime, so it is slower and barge-in is coarser.
+// It exists because Ultravox quota runs out mid-demo and a robot that can't
+// talk at all is worse than one that talks with a beat of latency.
+// ============================================================
+
+/** tools.js is in the Gemini dialect; NVIDIA wants OpenAI function specs. */
+function getNvidiaTools() {
+  return buildTools()[0].functionDeclarations.map((t) => ({
+    type: "function",
+    function: {
+      name: t.name,
+      description: t.description,
+      parameters: toJsonSchema(t.parameters || { type: "object", properties: {} }),
+    },
+  }));
+}
+
+let nvHistory = [];
+let nvRec = null;              // SpeechRecognition instance
+let nvThinking = false;        // a turn is in flight — don't start another
+// Hard kill switch, checked before anything (re)starts the mic. state.powerOn
+// is NOT enough: powerOff() tears the brain down before setStatus("offline")
+// flips that flag, so SpeechRecognition.onend cheerfully restarted the mic
+// mid-shutdown and the robot kept listening after Power Off.
+let nvActive = false;
+let nvUtterance = null;
+
+/** Run one tool call through the same dispatch Ultravox uses. */
+async function dispatchTool(name, args) {
+  try {
+    if (UI_TOOLS.has(name)) return executeUiTool(name, args);
+    if (BODY_TOOLS.has(name)) return executeBodyTool(name, args);
+    if (PEOPLE_TOOLS.has(name)) return await executePeopleTool(name, args);
+    return robot.execute(name, args);
+  } catch (e) {
+    console.error(`tool ${name} threw:`, e);
+    return { status: "error", reason: String(e?.message || e) };
+  }
+}
+
+// Chrome populates speechSynthesis.getVoices() ASYNCHRONOUSLY — it returns an
+// empty array on first call and fires `voiceschanged` later. Reading it inline
+// at speak time therefore found nothing, left utterance.voice null, and every
+// reply came out in the flat default voice instead of a natural one. So: cache
+// the list, refresh it on the event, and pick from the cache.
+let voiceCache = [];
+const PREFERRED_VOICES = [
+  "Microsoft Aria Online (Natural)",
+  "Microsoft Jenny Online (Natural)",
+  "Microsoft Sonia Online (Natural)",
+  "Microsoft Emma Online (Natural)",
+  "Google US English",
+  "Samantha",
+];
+
+function refreshVoices() {
+  try {
+    const v = window.speechSynthesis?.getVoices?.() || [];
+    if (v.length) voiceCache = v;
+  } catch (e) { /* unsupported browser */ }
+}
+refreshVoices();
+if (window.speechSynthesis) {
+  window.speechSynthesis.addEventListener?.("voiceschanged", refreshVoices);
+}
+
+function pickVoice() {
+  if (!voiceCache.length) refreshVoices();
+  return PREFERRED_VOICES.map((n) => voiceCache.find((v) => v.name.includes(n))).find(Boolean)
+    || voiceCache.find((v) => v.lang === "en-US")
+    || voiceCache.find((v) => v.lang?.startsWith("en"))
+    || null;
+}
+
+/** Speak with the browser voice, driving the same mouth/lip-sync state. */
+function nvSpeak(text) {
+  return new Promise((resolve) => {
+    const clean = String(text || "")
+      .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, "")  // emoji read aloud badly
+      .replace(/[*_`#]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!clean) return resolve();
+
+    const synth = window.speechSynthesis;
+    synth.cancel();
+
+    const u = new SpeechSynthesisUtterance(clean);
+    nvUtterance = u;
+    u.voice = pickVoice();
+    u.rate = 1.05;
+    u.pitch = 1.0;
+
+    // No real audio analyser here, so the mouth is driven by a synthetic level
+    // that starts and stops with the utterance.
+    let flap = null;
+    const start = () => {
+      state.speaking = true;
+      els.speakingDot?.classList.add("active");
+      flap = setInterval(() => {
+        currentVolume = 0.18 + Math.random() * 0.22;
+        publishSpeaking();
+      }, 80);
+    };
+    const done = () => {
+      clearInterval(flap);
+      currentVolume = 0;
+      state.speaking = false;
+      els.speakingDot?.classList.remove("active");
+      publishSpeaking(true);
+      nvUtterance = null;
+      resolve();
+    };
+
+    u.onstart = start;
+    u.onend = done;
+    u.onerror = done;
+
+    // Chrome sometimes swallows onstart/onend entirely; a duration-based
+    // backstop keeps the mic from staying shut forever.
+    const backstop = setTimeout(() => { if (nvUtterance === u) done(); },
+      Math.max(6000, (clean.length / 11) * 1000 + 4000));
+    const wrapped = () => { clearTimeout(backstop); };
+    u.addEventListener("end", wrapped);
+    u.addEventListener("error", wrapped);
+
+    setTimeout(() => synth.speak(u), 60);
+  });
+}
+
+/** One full turn: send history, run any tools, loop until the model speaks. */
+async function nvTurn(gen) {
+  nvThinking = true;
+  try {
+    // At most 3 tool rounds — enough for expression + motion + a follow-up.
+    // On the last round tools are taken away (tool_choice: "none"), because
+    // this model will happily keep calling tools forever and never say a word;
+    // removing the option is what forces it to actually speak.
+    const ROUNDS = 3;
+    for (let round = 0; round < ROUNDS; round++) {
+      if (gen !== sessionGen) return;
+      const lastRound = round === ROUNDS - 1;
+
+      const res = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          messages: nvHistory,
+          tools: getNvidiaTools(),
+          // Low temperature on purpose: this brain's job is to answer what was
+          // said, not to be inventive. Higher settings had it wandering onto
+          // topics the user never mentioned.
+          temperature: 0.3,
+          ...(lastRound ? { tool_choice: "none" } : {}),
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || res.statusText);
+      }
+      const data = await res.json();
+      if (gen !== sessionGen) return;
+
+      const calls = data.tool_calls || [];
+
+      if (calls.length) {
+        // Record the assistant's tool-call turn verbatim; the API rejects tool
+        // results that don't follow the call that requested them.
+        nvHistory.push({
+          role: "assistant",
+          content: data.text || "",
+          tool_calls: calls,
+        });
+
+        for (const c of calls) {
+          const name = c.function?.name;
+          let args = {};
+          try { args = JSON.parse(c.function?.arguments || "{}"); } catch (e) { args = {}; }
+          const result = await dispatchTool(name, args);
+          nvHistory.push({
+            role: "tool",
+            tool_call_id: c.id,
+            content: typeof result === "string" ? result : JSON.stringify(result ?? { status: "ok" }),
+          });
+        }
+
+        // If it also produced words, say them now rather than after the tools.
+        if (data.text) {
+          transcriptSet("bot", data.text);
+          botLine = null;
+          autoExpressFromSpeech(data.text);
+          postLog("conversation", { role: "robot", text: data.text });
+          await nvSpeak(data.text);
+        }
+        continue;   // go back for the spoken follow-up
+      }
+
+      const text = data.text || "";
+      nvHistory.push({ role: "assistant", content: text });
+      if (text) {
+        transcriptSet("bot", text);
+        botLine = null;
+        autoExpressFromSpeech(text);
+        postLog("conversation", { role: "robot", text });
+        await nvSpeak(text);
+      } else if (data.finish_reason === "length") {
+        logAction("nvidia: reasoning filled the token budget, no reply");
+      }
+      break;
+    }
+  } catch (e) {
+    const reason = String(e?.message || e);
+    logAction(`nvidia turn failed — ${reason}`);
+    transcriptSet("bot", `(brain error — ${reason})`);
+    botLine = null;
+  } finally {
+    nvThinking = false;
+    // Trim history but always keep the system prompt at index 0.
+    if (nvHistory.length > 41) nvHistory = [nvHistory[0], ...nvHistory.slice(-40)];
+    if (nvActive && gen === sessionGen && !state.muted) startNvRecognition(gen);
+  }
+}
+
+function startNvRecognition(gen) {
+  if (!nvActive || gen !== sessionGen) return;
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) {
+    setStatus("error", "this browser has no SpeechRecognition");
+    logAction("nvidia mode needs Chrome or Edge (SpeechRecognition missing)");
+    return;
+  }
+  if (nvRec) { try { nvRec.abort(); } catch (e) {} nvRec = null; }
+
+  const rec = new SR();
+  nvRec = rec;
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.lang = "en-US";
+
+  let silence = null;
+  let heard = "";
+
+  rec.onresult = (ev) => {
+    if (gen !== sessionGen || nvThinking) return;
+    let text = "";
+    for (let i = ev.resultIndex; i < ev.results.length; i++) text += ev.results[i][0].transcript;
+    text = text.trim();
+    if (text) {
+      heard = text;
+      transcriptSet("user", heard);
+      autoExpressFromUser(heard);
+    }
+
+    // Fire on ~1.2 s of silence: long enough for a breath, short enough that
+    // the reply doesn't feel abandoned.
+    clearTimeout(silence);
+    silence = setTimeout(() => {
+      if (!heard || gen !== sessionGen || nvThinking) return;
+      const utterance = heard;
+      heard = "";
+      userLine = null;
+      postLog("conversation", { role: "user", text: utterance });
+      nvHistory.push({ role: "user", content: utterance });
+      try { rec.stop(); } catch (e) {}   // mic off while it talks — no self-hearing
+      nvTurn(gen);
+    }, 1200);
+  };
+
+  rec.onerror = (ev) => {
+    if (ev.error === "no-speech" || ev.error === "aborted") return;
+
+    // A denied or unavailable mic is permanent for this page load. Retrying it
+    // produced an error every ~250 ms forever (onerror → onend → restart),
+    // which buried the real log under hundreds of identical lines.
+    if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
+      nvActive = false;
+      logAction("microphone blocked — allow mic access and power on again (typing still works)");
+      // Deliberately stays ONLINE rather than erroring out: the brain is fine,
+      // only the ears are missing, and typed input must keep working — which it
+      // wouldn't if this cleared state.powerOn.
+      setStatus("online", "typing only — mic blocked");
+      return;
+    }
+    logAction(`mic error: ${ev.error}`);
+  };
+
+  rec.onend = () => {
+    clearTimeout(silence);
+    // Restart unless we're mid-turn (nvTurn restarts it when it finishes).
+    if (nvActive && gen === sessionGen && !state.muted && !nvThinking) {
+      setTimeout(() => {
+        if (nvActive && gen === sessionGen && !nvThinking) { try { rec.start(); } catch (e) {} }
+      }, 250);
+    }
+  };
+
+  try { rec.start(); } catch (e) {}
+}
+
+async function runNvidiaMode(gen, reason = "") {
+  brainName = "nvidia";
+  nvActive = true;
+  nvHistory = [{ role: "system", content: SYSTEM_PROMPT }];
+
+  setStatus("online", "NVIDIA brain");
+  setMedia(true, camStream ? "Browser voice + camera" : "Browser voice");
+  logAction(reason
+    ? `online — NVIDIA brain (${reason})`
+    : "online — NVIDIA brain (browser speech + tool calling)");
+  relay.publish("brain", { brain: "nvidia" });
+
+  // Warm the voice cache now so the FIRST reply already has a natural voice.
+  refreshVoices();
+  const v = pickVoice();
+  logAction(v ? `voice: ${v.name}` : "voice: browser default (no named voices yet)");
+
+  startNvRecognition(gen);
+}
+
+function teardownNvidia() {
+  nvActive = false;          // must come first — onend checks it
+  nvThinking = false;
+  if (nvRec) {
+    // Null the handlers before aborting: abort() fires onend synchronously, and
+    // a live handler there is exactly how the mic used to resurrect itself.
+    try { nvRec.onend = null; nvRec.onresult = null; nvRec.onerror = null; } catch (e) {}
+    try { nvRec.abort(); } catch (e) {}
+    try { nvRec.stop(); } catch (e) {}
+    nvRec = null;
+  }
+  try { window.speechSynthesis.cancel(); } catch (e) {}
+  nvUtterance = null;
+  nvHistory = [];
 }
