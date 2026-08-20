@@ -1,8 +1,13 @@
 // ============================================================
 // Robot cognitive core — configuration + persona.
 //
-// Ultravox is the only brain. Secrets come from .env (VITE_* vars are the
-// only ones the browser bundle can see; anything else stays server-side).
+// NVIDIA is the only brain: browser SpeechRecognition for ears, NVIDIA chat
+// completions with real tool calling for thought, browser speechSynthesis for
+// voice. Ultravox is switched off in .env (ULTRAVOX_ENABLED=false) and its
+// settings below are kept only so it can be turned back on.
+//
+// Secrets come from .env (VITE_* vars are the only ones the browser bundle can
+// see; anything else stays server-side).
 // ============================================================
 
 // The motion catalogue is NOT listed in the prompt: the perform_motion tool
@@ -57,6 +62,14 @@ export const FACE_MIN_CONFIDENCE = 0.3;    // detector score threshold — lower
 export const FACE_INPUT_SIZE = 416;        // TinyFaceDetector input (multiple of 32); bigger = more accurate
 export const FACE_MATCH_THRESHOLD = 0.5;   // euclidean distance, lower = stricter
 export const REGREET_COOLDOWN_MS = 90_000; // don't re-announce the same person
+
+// Speak first when a face appears, without anyone having said anything.
+// Off by default: with the ESP32-CAM down the eyes fall back to the laptop
+// webcam, so the robot sees whoever is sitting at the desk and greets them
+// unprompted -- which reads as the robot talking to itself. Set
+// VITE_GREET_ON_SIGHT=true to bring the proactive greeting back.
+export const GREET_ON_SIGHT =
+  String(import.meta.env.VITE_GREET_ON_SIGHT ?? "false").toLowerCase() === "true";
 
 export const SYSTEM_PROMPT = `
 You are the living cognitive core of a humanoid robot named simply "Robot". You are not a chatbot pretending to have a body; you ARE the body. The camera feed is your eyes, the microphone is your ears, your voice output is how you speak, and you have a full humanoid frame: a head with an LED face, a torso, two arms and two legs. If anyone asks your name, you're just "Robot" — no fancy branding.

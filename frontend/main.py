@@ -77,6 +77,16 @@ load_env(os.path.join(ROOT_DIR, ".env"))
 # screen rather than silent.
 # =====================================================================
 VALID_MODES = ("ultravox", "nvidia", "auto")
+
+# Ultravox is switched OFF at the source. The code below is left exactly as it
+# was -- minting, quota guards, the client session -- so it can be switched back
+# on with one line, but with this false nothing can reach it: /api/mode reports
+# the key as absent, /api/ultravox refuses, and every mode collapses to nvidia.
+# The brain is now: browser SpeechRecognition -> NVIDIA chat completions with
+# real tool calling -> browser speechSynthesis.
+ULTRAVOX_ENABLED = str(
+    ENV_VARS.get("ULTRAVOX_ENABLED") or os.environ.get("ULTRAVOX_ENABLED") or "false"
+).strip().lower() in ("1", "true", "yes", "on")
 # Defaults to nvidia: the Ultravox subscription keeps hitting "Set up your
 # subscription to make more calls", and a brain that always works beats a
 # better brain that intermittently doesn't.
@@ -84,6 +94,13 @@ ROBOT_MODE = (ENV_VARS.get("ROBOT_MODE") or os.environ.get("ROBOT_MODE") or "nvi
 if ROBOT_MODE not in VALID_MODES:
     print(f"[Robot] WARNING: ROBOT_MODE={ROBOT_MODE!r} is not one of {VALID_MODES}; using 'auto'.")
     ROBOT_MODE = "auto"
+
+# With Ultravox off there is only one brain, so "auto" and "ultravox" would both
+# be lies. Collapse them here rather than in the client: the browser asks the
+# server which brains exist, and a single answer keeps the two in agreement.
+if not ULTRAVOX_ENABLED and ROBOT_MODE != "nvidia":
+    print(f"[Robot] ULTRAVOX_ENABLED=false — forcing mode {ROBOT_MODE!r} -> 'nvidia'")
+    ROBOT_MODE = "nvidia"
 
 ULTRAVOX_MODEL = ENV_VARS.get("ULTRAVOX_MODEL") or "fixie-ai/ultravox"
 ULTRAVOX_VOICE = ENV_VARS.get("ULTRAVOX_VOICE") or "Mark"
@@ -113,10 +130,15 @@ async def get_mode():
     entirely when it isn't configured, instead of failing a call to find out."""
     return {
         "mode": ROBOT_MODE,
-        "ultravox_configured": bool(ENV_VARS.get("ULTRAVOX_API_KEY") or ENV_VARS.get("VITE_ULTRAVOX_API_KEY")),
+        # Reported false while the switch is off even though the key is still in
+        # .env, because this is the flag the client uses to decide whether to try
+        # a call at all. "Configured" here means "usable", not "present".
+        "ultravox_configured": ULTRAVOX_ENABLED and bool(
+            ENV_VARS.get("ULTRAVOX_API_KEY") or ENV_VARS.get("VITE_ULTRAVOX_API_KEY")),
+        "ultravox_enabled": ULTRAVOX_ENABLED,
         "nvidia_configured": bool(ENV_VARS.get("NVIDIA_API_KEY") or os.environ.get("NVIDIA_API_KEY")),
         "ultravox_model": ULTRAVOX_MODEL,
-        "nvidia_model": ENV_VARS.get("NVIDIA_MODEL") or "stepfun-ai/step-3.7-flash",
+        "nvidia_model": ENV_VARS.get("NVIDIA_MODEL") or "nvidia/nemotron-3.5-lightning-30b-a3b",
         "ultravox_max_duration": ULTRAVOX_MAX_DURATION,
         "ultravox_idle_hangup_s": ULTRAVOX_IDLE_HANGUP,
         "calls_minted": _mint_state["count"],
@@ -130,6 +152,14 @@ async def create_ultravox_call(request: Request):
     The API key deliberately never reaches the browser — the client only ever
     receives the single-use joinUrl this returns.
     """
+    # Hard stop before anything is minted or billed. Left as an early return so
+    # the whole implementation below stays readable and reversible.
+    if not ULTRAVOX_ENABLED:
+        return JSONResponse(status_code=503, content={
+            "error": "Ultravox is disabled — the NVIDIA brain is the only one in use. "
+                     "Set ULTRAVOX_ENABLED=true in .env to turn it back on."
+        })
+
     try:
         data = await request.json()
         system_prompt = data.get("systemPrompt", "")
@@ -211,7 +241,7 @@ async def create_ultravox_call(request: Request):
 #   /api/think  one-shot text reasoning, no tools, no conversation.
 # =====================================================================
 NVIDIA_URL = ENV_VARS.get("NVIDIA_URL") or "https://integrate.api.nvidia.com/v1/chat/completions"
-NVIDIA_MODEL = ENV_VARS.get("NVIDIA_MODEL") or "stepfun-ai/step-3.7-flash"
+NVIDIA_MODEL = ENV_VARS.get("NVIDIA_MODEL") or "nvidia/nemotron-3.5-lightning-30b-a3b"
 
 
 async def nvidia_post(payload: dict, timeout_s: float = 120.0):
@@ -605,5 +635,21 @@ if __name__ == "__main__":
     import uvicorn
     # Use environment port or default to 8080
     port = int(ENV_VARS.get("PORT") or os.environ.get("PORT") or 8080)
-    print(f"[Server] Starting server on http://localhost:{port}")
-    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=True)
+
+    # reload=True is deliberately NOT the default. uvicorn's reloader spawns the
+    # worker through multiprocessing, and on Windows multiprocessing launches it
+    # with sys._base_executable — the system interpreter, not this virtualenv's.
+    # The child then binds :8080 without being able to import aiohttp or fastapi,
+    # so the port looks taken while nothing ever answers a request. start.bat is
+    # a launcher, not a dev loop, so it wants the plain single-process server.
+    #
+    # Set RELOAD=1 (env or .env) if you do want auto-reload while editing; run it
+    # from an activated venv so the interpreter it re-spawns is the right one.
+    reload = str(ENV_VARS.get("RELOAD") or os.environ.get("RELOAD") or "").strip().lower() \
+        in ("1", "true", "yes", "on")
+
+    print(f"[Server] Starting server on http://localhost:{port}"
+          f"{' (auto-reload)' if reload else ''}")
+    # An import string is required for reload; the app object is fine otherwise
+    # and avoids depending on this file being importable as top-level `main`.
+    uvicorn.run("main:app" if reload else app, host="0.0.0.0", port=port, reload=reload)

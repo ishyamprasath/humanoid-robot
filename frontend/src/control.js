@@ -41,6 +41,7 @@ const els = {
     camToggleBtn: $('camToggleBtn'),
     recenterBtn: $('recenterBtn'),
     remoteVideo: $('remoteVideo'),
+    esp32Cam: $('esp32Cam'),
     camFrame: document.querySelector('.cam-frame'),
     modeNote: $('modeNote'),
 };
@@ -223,8 +224,21 @@ relay.on('brain', (payload) => {
         const res = await fetch('/api/mode');
         if (!res.ok) return;
         const m = await res.json();
+
+        // Ultravox switched off server-side: drop the buttons that would select
+        // it rather than leaving them to fail. A control that cannot work is
+        // worse than no control -- especially mid-demo, which is when someone
+        // reaches for the brain switch in the first place.
+        if (m.ultravox_enabled === false) {
+            [...els.brainBtns].forEach((b) => {
+                if (b.dataset.brain !== 'nvidia') b.remove();
+            });
+            els.brainBtns = document.querySelectorAll('.brain-btn');
+        }
+
         const notes = [];
-        if (!m.ultravox_configured) notes.push('no ultravox key');
+        if (m.ultravox_enabled === false) notes.push('ultravox off');
+        else if (!m.ultravox_configured) notes.push('no ultravox key');
         if (!m.nvidia_configured) notes.push('no nvidia key');
         els.modeNote.textContent =
             `brain policy ${m.mode}${notes.length ? ` · ${notes.join(' · ')}` : ''} · ${m.nvidia_model}`;
@@ -361,6 +375,50 @@ relay.on('log', (payload) => {
 
 relay.connect();
 
+// ---------------- ESP32-CAM (direct, via the backend proxy) ----------------
+// The camera serves exactly one streaming client, which is why nothing here
+// talks to it directly: the backend holds that single slot and re-broadcasts,
+// so this dashboard, the display page and the ROS 2 node can all watch at once.
+//
+// An <img> pointed at a multipart/x-mixed-replace URL is the whole player --
+// the browser decodes the MJPEG itself. It needs no power-on and no display
+// page, so the operator can see through the robot's eyes before waking it.
+const ESP32_STREAM_URL = '/api/camera/stream';
+let esp32Retry = null;
+
+function showEsp32(on) {
+    els.camFrame?.classList.toggle('esp32', on);
+    els.camFrame?.classList.toggle('live', on);
+}
+
+function startEsp32Cam() {
+    const img = els.esp32Cam;
+    if (!img) return;
+
+    // A fresh query string each attempt: without it the browser will happily
+    // re-attach to the dead stream sitting in its cache.
+    img.src = `${ESP32_STREAM_URL}?r=${Date.now()}`;
+
+    img.onload = () => { clearTimeout(esp32Retry); showEsp32(true); };
+    img.onerror = () => {
+        showEsp32(false);
+        // The camera drops off Wi-Fi regularly; keep trying rather than
+        // leaving a dead pane until someone reloads the dashboard.
+        clearTimeout(esp32Retry);
+        esp32Retry = setTimeout(startEsp32Cam, 5000);
+    };
+}
+
+(async () => {
+    try {
+        const res = await fetch('/api/camera/config');
+        if (!res.ok) return;
+        const cfg = await res.json();
+        if (!cfg.configured) return;   // no ESP32 — leave the WebRTC path alone
+        startEsp32Cam();
+    } catch (e) { /* dashboard still works without a camera */ }
+})();
+
 // ---------------- WebRTC camera receiver ----------------
 let rtcPeerConnection = null;
 
@@ -381,7 +439,13 @@ relay.on('webrtc_offer', async (payload) => {
     rtcPeerConnection.ontrack = (e) => {
         if (els.remoteVideo && e.streams && e.streams[0]) {
             els.remoteVideo.srcObject = e.streams[0];
-            els.camFrame?.classList.add('live');
+            // Don't clear the 'esp32' class: when the robot's own camera is
+            // live it is the authoritative view, and the display page may be
+            // sending its laptop webcam instead. Showing that here would put a
+            // picture of the operator's room where the robot's eyes belong.
+            if (!els.camFrame?.classList.contains('esp32')) {
+                els.camFrame?.classList.add('live');
+            }
         }
     };
 

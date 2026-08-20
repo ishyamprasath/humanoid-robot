@@ -23,7 +23,7 @@
 // ============================================================
 
 import {
-  CAMERA_HFOV, MAX_RETRIES, REGREET_COOLDOWN_MS,
+  CAMERA_HFOV, MAX_RETRIES, REGREET_COOLDOWN_MS, GREET_ON_SIGHT,
   RETRY_DELAY_MS, ROOM_HALF_METERS as ROOM_HALF,
   SYSTEM_PROMPT, ULTRAVOX_MODEL, VOICE_NAME,
 } from "./config.js";
@@ -423,6 +423,18 @@ function sendContext(text) {
 async function handlePersonChange(who) {
   state.visitor = who;
   if (who === null || !session) return;
+
+  // Seeing someone is not the same as being spoken to. Recognition still runs
+  // (the name badge and the log stay useful), but with GREET_ON_SIGHT off the
+  // robot stays quiet until it is actually addressed -- otherwise it starts
+  // talking at whoever happens to be in front of the webcam, with no input.
+  if (!GREET_ON_SIGHT) {
+    logAction(who === "unknown"
+      ? "unfamiliar face in view (greeting suppressed)"
+      : `recognized ${who} (greeting suppressed)`);
+    if (who !== "unknown") peopleStore.touch(who);
+    return;
+  }
 
   if (who === "unknown") {
     logAction("👤 unfamiliar face in view");
@@ -860,7 +872,10 @@ async function connect() {
   setStatus("connecting", "waking up…");
 
   const want = forcedBrain || serverMode.mode || "auto";
-  const canUltravox = serverMode.ultravox_configured !== false;
+  // ultravox_enabled=false is the server switching the brain off outright, not
+  // a missing key. Checked separately so the reason on screen is the true one.
+  const ultravoxOff = serverMode.ultravox_enabled === false;
+  const canUltravox = !ultravoxOff && serverMode.ultravox_configured !== false;
   const canNvidia = serverMode.nvidia_configured !== false;
 
   if (want === "nvidia") {
@@ -869,8 +884,11 @@ async function connect() {
   }
 
   if (!canUltravox) {
-    if (!canNvidia) return brainUnavailable("no brain configured — set ULTRAVOX_API_KEY or NVIDIA_API_KEY in .env");
-    return runNvidiaMode(gen, "no Ultravox key");
+    if (!canNvidia) return brainUnavailable("no brain configured — set NVIDIA_API_KEY in .env");
+    // Covers a stale dashboard asking for "ultravox" explicitly: the request is
+    // honoured as NVIDIA rather than failing, because refusing to wake up is a
+    // worse answer than waking up on the brain that actually exists.
+    return runNvidiaMode(gen, ultravoxOff ? "Ultravox is disabled" : "no Ultravox key");
   }
 
   // "auto" falls back to nvidia if the Ultravox call can't be created (an

@@ -93,12 +93,18 @@ body.control-app {
   background: linear-gradient(180deg, #16181d, #0c0d10);
   overflow: hidden;
 }
-#remoteVideo {
+#remoteVideo,
+#esp32Cam {
   width: 100%; height: 100%;
   display: block;
   object-fit: contain;
   background: transparent;
 }
+/* Only one source is ever shown. The ESP32 feed wins when it is live; the
+   WebRTC element stays for the laptop-webcam fallback the display page sends. */
+#esp32Cam { display: none; }
+.cam-frame.esp32 #esp32Cam { display: block; }
+.cam-frame.esp32 #remoteVideo { display: none; }
 .cam-placeholder {
   position: absolute; inset: 0;
   display: grid; place-content: center; justify-items: center;
