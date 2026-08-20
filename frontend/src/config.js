@@ -27,6 +27,19 @@ export const MODEL_FRAME_FPS = Math.max(0.2, Number(import.meta.env.VITE_MODEL_F
 export const MODEL_FRAME_WIDTH = 320;
 export const MODEL_FRAME_JPEG_QUALITY = 0.4;
 
+// ---------------- Camera source ----------------
+// The eyes are an ESP32-CAM on the robot, reached through the backend proxy
+// (see camera-source.js). "auto" falls back to the laptop webcam when the
+// camera is unreachable, which is what you want on a dev machine; "esp32"
+// refuses to fall back, which is what you want on the robot — a silent
+// substitution there means the robot narrates the wrong room entirely.
+//   auto | esp32 | webcam
+export const CAMERA_SOURCE = import.meta.env.VITE_CAMERA_SOURCE ?? "auto";
+export const CAMERA_FPS = Number(import.meta.env.VITE_CAMERA_FPS ?? 30);
+// How long to wait for the first ESP32 frame before declaring it dead. Generous
+// because the ESP32 re-initialises its sensor when a new stream client attaches.
+export const CAMERA_FIRST_FRAME_TIMEOUT_MS = Number(import.meta.env.VITE_CAMERA_TIMEOUT_MS ?? 8000);
+
 // World frame — 4 m x 4 m room, origin at center, +x east, +y north
 export const ROOM_HALF_METERS = 2.0;
 export const CAMERA_HFOV = Math.PI / 3; // 60° horizontal field of view

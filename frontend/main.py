@@ -6,9 +6,17 @@ import sys
 from datetime import datetime
 from pathlib import Path
 from fastapi import FastAPI, Request, WebSocket
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
+
+# start.bat runs this from inside frontend/ (module `main`), while uvicorn is
+# usually pointed at `frontend.main` from the repo root. Only one of these two
+# import forms resolves in each case.
+try:
+    from .esp32_cam import BOUNDARY as CAM_BOUNDARY, Esp32Cam
+except ImportError:
+    from esp32_cam import BOUNDARY as CAM_BOUNDARY, Esp32Cam
 
 app = FastAPI()
 app.add_middleware(
@@ -390,6 +398,87 @@ async def log_action(request: Request):
         return {"status": "ok"}
     except Exception as e:
         return JSONResponse(status_code=400, content={"error": str(e)})
+
+# =====================================================================
+# ESP32-CAM — the robot's eyes.
+#
+# The camera is on the robot, not the laptop, so the display page and the
+# `esp32_cam` ROS 2 node both want the same feed. The ESP32's web server can
+# only hold one streaming client at a time, so the backend takes that single
+# slot and fans frames out locally (see esp32_cam.py).
+#
+# Going through here also keeps the feed same-origin for the browser: the
+# display draws the video into a canvas for face recognition, and a
+# cross-origin frame would taint that canvas and break getImageData.
+# =====================================================================
+ESP32_CAM_HOST = (
+    ENV_VARS.get("ESP32_CAM_HOST")
+    or os.environ.get("ESP32_CAM_HOST")
+    or ""
+).strip()
+ESP32_CAM_STREAM_URL = (ENV_VARS.get("ESP32_CAM_STREAM_URL") or "").strip()
+ESP32_CAM_SNAPSHOT_URL = (ENV_VARS.get("ESP32_CAM_SNAPSHOT_URL") or "").strip()
+
+camera = Esp32Cam(ESP32_CAM_HOST, ESP32_CAM_STREAM_URL, ESP32_CAM_SNAPSHOT_URL)
+if ESP32_CAM_HOST:
+    print(f"[Camera] ESP32-CAM configured at {camera.host} — proxying on /api/camera/stream")
+else:
+    print("[Camera] ESP32_CAM_HOST not set — the display falls back to the laptop webcam")
+
+
+@app.get("/api/camera/config")
+async def camera_config():
+    """What the client should open, and whether it's worth opening.
+
+    The display asks this before deciding between the ESP32 feed and the local
+    webcam, so `configured` has to answer without touching the camera — a probe
+    here would add seconds to page load.
+    """
+    return {"configured": bool(camera.host), **camera.status()}
+
+
+@app.get("/api/camera/status")
+async def camera_status():
+    """Liveness, actually probed. Unlike /config this may take a moment: it
+    opens the stream if nothing is watching, which is the only way to tell a
+    camera that is off from one that simply has no viewers."""
+    if not camera.host:
+        return {"configured": False, "live": False, "reason": "ESP32_CAM_HOST not set"}
+    frame = await camera.snapshot(timeout_s=8.0)
+    return {"configured": True, "live": bool(frame), "bytes": len(frame) if frame else 0, **camera.status()}
+
+
+@app.get("/api/camera/stream")
+async def camera_stream():
+    """MJPEG re-broadcast of the shared upstream feed. Any number of clients."""
+    if not camera.host:
+        return JSONResponse(status_code=503, content={"error": "ESP32_CAM_HOST not configured"})
+    return StreamingResponse(
+        camera.mjpeg(),
+        media_type=f"multipart/x-mixed-replace; boundary={CAM_BOUNDARY}",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+            "Connection": "close",
+        },
+    )
+
+
+@app.get("/api/camera/snapshot")
+async def camera_snapshot():
+    """One JPEG — for ROS 2 nodes that poll, and for still captures."""
+    if not camera.host:
+        return JSONResponse(status_code=503, content={"error": "ESP32_CAM_HOST not configured"})
+    frame = await camera.snapshot()
+    if not frame:
+        return JSONResponse(status_code=504, content={"error": "no frame from camera", "detail": camera.last_error})
+    return Response(content=frame, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.on_event("shutdown")
+async def _close_camera():
+    await camera.stop()
+
 
 @app.websocket("/relay")
 async def relay_endpoint(websocket: WebSocket):

@@ -36,6 +36,7 @@ import { relay } from "./relay.js";
 import { LedFace, EXPRESSIONS as EXPRESSION_LIST } from "./face-renderer.js";
 import { MOTION_BY_ID, normalizeMotion } from "./motions.js";
 import { inferExpression, inferListeningExpression } from "./sentiment.js";
+import { openCamera } from "./camera-source.js";
 import { UltravoxSession } from "ultravox-client";
 
 relay.connect();
@@ -226,6 +227,9 @@ let sessionGen = 0;        // guards stale callbacks after power-off
 let brainName = "none";    // "ultravox" | "nvidia" | "none"
 
 let camStream = null;
+// The resolved camera source (ESP32-CAM or the local webcam) — kept so it can
+// be released properly; see stopCamera().
+let camSource = null;
 let retries = 0;
 let userLine = null, botLine = null;
 
@@ -681,26 +685,37 @@ function publishSpeaking(force = false) {
 
 // ----------------------------------------------------------
 // Camera — native-fps preview feeding in-browser face recognition.
-// Nothing is uploaded: Ultravox is an audio pipeline, and identity comes from
-// the local face engine, so the video never leaves this machine.
+//
+// The eyes are the ESP32-CAM on the robot, proxied through our backend and
+// wrapped back into a MediaStream by camera-source.js, so everything below here
+// is unchanged from when this was a plain webcam. Nothing is uploaded: Ultravox
+// is an audio pipeline, and identity comes from the local face engine, so the
+// video never leaves this machine.
 // ----------------------------------------------------------
 async function startCamera() {
   try {
-    camStream = await navigator.mediaDevices.getUserMedia({
-      video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
-    });
+    const cam = await openCamera((note) => logAction(`camera — ${note}`));
+    camSource = cam;
+    camStream = cam.stream;
     els.cameraFeed.srcObject = camStream;
     els.cameraIdle.style.display = "none";
+    logAction(`eyes → ${cam.label}`);
+    relay.publish("camera_source", { source: cam.source, label: cam.label });
     return true;
   } catch (e) {
     els.cameraIdle.textContent = "camera unavailable";
-    logAction(`camera off — ${e.name || e}`);
+    logAction(`camera off — ${e.message || e.name || e}`);
+    relay.publish("camera_source", { source: "none", label: "camera unavailable" });
     return false;
   }
 }
 
 function stopCamera() {
+  // stop() also tears down the ESP32 HTTP connection, which matters: the camera
+  // serves one streaming client, so a leaked connection locks everyone else out.
+  try { camSource?.stop(); } catch {}
   try { camStream?.getTracks().forEach((t) => t.stop()); } catch {}
+  camSource = null;
   camStream = null;
   els.cameraFeed.srcObject = null;
   els.cameraIdle.style.display = "";
@@ -711,7 +726,7 @@ function stopCamera() {
 // The Gemini session is started separately by powerOn() / connect().
 async function bootCamera() {
   const ok = await startCamera();
-  setMedia(ok, ok ? "Camera ready" : "No camera");
+  setMedia(ok, ok ? `Camera ready (${camSource?.source ?? "?"})` : "No camera");
   if (!ok) return;
   logAction("camera live — face detection starting…");
   const faceOk = await faceEngine.init();

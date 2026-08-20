@@ -229,17 +229,40 @@ now the only copy.
 | [`frontend/src/tools.js`](frontend/src/tools.js) | Tool declarations |
 | [`frontend/src/robot.js`](frontend/src/robot.js) | World model + task queue |
 | [`frontend/src/faces.js`](frontend/src/faces.js) | In-browser face recognition |
-| [`ros2/humanoid_control/`](ros2) | ROS 2 Jazzy per-limb nodes — **not used by the app** |
+| [`frontend/src/camera-source.js`](frontend/src/camera-source.js) | ESP32-CAM feed → MediaStream |
+| [`frontend/esp32_cam.py`](frontend/esp32_cam.py) | Camera ingest hub — one upstream, many subscribers |
+| [`ros2/humanoid_control/`](ros2) | ROS 2 Jazzy — limb nodes, voice bridge, camera driver |
+| [`tools/check_esp32cam.py`](tools/check_esp32cam.py) | Camera diagnostic |
 | [`firmware/`](firmware) | ESP32 sketch (hardware arm, no longer driven by the app) |
 
-## ROS 2 Jazzy
+## ROS 2 Jazzy — the physical robot
 
-[`ros2/humanoid_control/`](ros2) holds four standalone limb controllers —
-`arm_right.py`, `arm_left.py`, `leg_right.py`, `leg_left.py`. Nothing in the
-running app imports or launches them; they are the hardware-side counterpart,
-using the same motion names and the same sign conventions as
-`frontend/src/humanoid.js` so poses port over unchanged. See
-[`ros2/README.md`](ros2/README.md).
+[`ros2/humanoid_control/`](ros2) drives the hardware from the same voice stack
+that drives the simulator. Four limb controllers, a voice bridge and the camera
+driver:
+
+```bash
+ros2 launch humanoid_control humanoid.launch.py laptop_ip:=192.168.137.1
+```
+
+`voice_bridge` joins the backend's relay socket as one more listener, so it
+receives the *identical* `perform_motion` event the simulator does. That is the
+whole integration: the robot and the on-screen twin cannot disagree, and no code
+in `frontend/` knows ROS 2 exists.
+
+`motion_map.py` translates the 52-motion catalogue into limb commands and marks
+each one **full** (30), **approximate** (13, e.g. a bow plays as a crouch — no
+waist joint) or **unsupported** (9, e.g. push-ups). Unsupported motions hold
+position and say so in the activity feed rather than substituting a different
+gesture.
+
+Bring it up without commanding a servo, to check speech is arriving first:
+
+```bash
+ros2 launch humanoid_control humanoid.launch.py dry_run:=true
+```
+
+See [`ros2/README.md`](ros2/README.md).
 
 ## Secrets
 
@@ -248,6 +271,7 @@ All keys live in the repo-root `.env` (gitignored):
 - `NVIDIA_API_KEY` — the default brain (`/api/chat`) and `/api/think`
 - `ULTRAVOX_API_KEY` — the realtime brain, optional
 - `ROBOT_MODE` — `nvidia` | `ultravox` | `auto`
+- `ESP32_CAM_HOST` — the robot's camera (not a secret, but it lives here too)
 
 **No key is ever sent to the browser.** The client asks `/api/ultravox` for a
 call and receives only a single-use `joinUrl`; NVIDIA is called entirely
@@ -255,12 +279,36 @@ server-side. Do not reintroduce a `VITE_`-prefixed API key — Vite inlines thos
 straight into the public bundle, which is exactly how the Ultravox key was
 leaking into shipped JS before.
 
-## Pure simulation
+## The eyes are an ESP32-CAM
 
-The physical ESP32 servo arm has been removed — tools, client dispatch, backend
-proxy and dashboard status. `perform_motion` already covers every gesture the
-arm could do, with a whole body behind it instead of one limb. The firmware
-sketch is still in `firmware/` if you want to wire it back up.
+The camera is on the robot, not the laptop. The backend proxies it at
+`/api/camera/stream`, and [`camera-source.js`](frontend/src/camera-source.js)
+paints that MJPEG feed into a canvas and hands `captureStream()` back as a
+MediaStream — so face recognition, the tracking overlay and the WebRTC feed to
+the dashboard are unchanged from when this was a webcam.
+
+The proxy is not decoration. The ESP32's web server holds one connection for the
+whole duration of a stream, so whichever client connects first locks out every
+other one — and the browser head and the `esp32_cam` ROS 2 node both need it.
+The backend takes that single upstream slot and fans frames out locally. Serving
+same-origin also keeps the canvas untainted, which is what lets the face engine
+call `getImageData` at all.
+
+`VITE_CAMERA_SOURCE` picks the source: `auto` falls back to the laptop webcam
+when the ESP32 is unreachable (right for a dev machine), `esp32` refuses to fall
+back (right for the robot — a silent substitution there means it narrates the
+room it is sitting in front of, not the one it is looking at).
+
+Camera not coming up?
+
+```bash
+python tools/check_esp32cam.py
+```
+
+The physical ESP32 servo *arm* is still gone — tools, client dispatch, backend
+proxy and dashboard status. `perform_motion` covers every gesture it could do,
+with a whole body behind it instead of one limb. That firmware sketch is in
+`firmware/` if you want to wire it back up.
 
 Gemini Live and a local-LLM mode used to live here too. They are gone. Three
 half-wired brains meant a failure in one silently became a different one; the
