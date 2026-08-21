@@ -13,8 +13,7 @@
   "dependencies": {
     "@google/genai": "^1.16.0",
     "@vladmandic/face-api": "^1.7.15",
-    "three": "^0.180.0",
-    "ultravox-client": "^0.5.0"
+    "three": "^0.180.0"
   },
   "devDependencies": {
     "vite": "^7.1.3"

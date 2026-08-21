@@ -25,7 +25,7 @@
 import {
   CAMERA_HFOV, MAX_RETRIES, REGREET_COOLDOWN_MS, GREET_ON_SIGHT,
   RETRY_DELAY_MS, ROOM_HALF_METERS as ROOM_HALF,
-  SYSTEM_PROMPT, ULTRAVOX_MODEL, VOICE_NAME,
+  SYSTEM_PROMPT, VOICE_NAME,
 } from "./config.js";
 import { FaceEngine } from "./faces.js";
 import { PeopleStore } from "./people-store.js";
@@ -37,7 +37,6 @@ import { LedFace, EXPRESSIONS as EXPRESSION_LIST } from "./face-renderer.js";
 import { MOTION_BY_ID, normalizeMotion } from "./motions.js";
 import { inferExpression, inferListeningExpression } from "./sentiment.js";
 import { openCamera } from "./camera-source.js";
-import { UltravoxSession } from "ultravox-client";
 
 relay.connect();
 
@@ -211,20 +210,10 @@ const state = {
 // humanoid's head, so the two screens can never drift apart.
 const ledFace = new LedFace(els.robotFace);
 
-// Clean up hot-reloaded stale instances
-if (window.activeUltravoxSession) {
-    console.log("🔌 Leaving stale hot-reloaded Ultravox call...");
-    try { window.activeUltravoxSession.leaveCall(); } catch(e){}
-    window.activeUltravoxSession = null;
-}
-
 let session = null;
-// Held separately from `session` so a call that is still inside joinCall() when
-// Power Off lands can still be left — that race is what kept the robot talking.
-let lastUvSession = null;
 let player = null;
 let sessionGen = 0;        // guards stale callbacks after power-off
-let brainName = "none";    // "ultravox" | "nvidia" | "none"
+let brainName = "none";    // "nvidia" | "none"
 
 let camStream = null;
 // The resolved camera source (ESP32-CAM or the local webcam) — kept so it can
@@ -801,41 +790,34 @@ window.addEventListener("pagehide", () => {
   releaseBrainLock();
 });
 
-// Local idle watchdog. Ultravox hangs up on silence by itself; this is the
-// belt-and-braces copy so our own state doesn't sit "online" afterwards.
+// Local idle watchdog.
 const IDLE_POWEROFF_MS = 180_000;
 let lastActivity = Date.now();
 function markActivity() { lastActivity = Date.now(); }
 setInterval(() => {
-  if (!state.powerOn || brainName !== "ultravox") return;
+  if (!state.powerOn || brainName !== "nvidia") return;
   if (Date.now() - lastActivity < IDLE_POWEROFF_MS) return;
-  logAction(`idle ${Math.round(IDLE_POWEROFF_MS / 1000)}s — powering down to save call time`);
+  logAction(`idle ${Math.round(IDLE_POWEROFF_MS / 1000)}s — powering down`);
   powerOff();
 }, 15_000);
 
 async function powerOn() {
   if (session || state.powerOn) return;
 
-  // Refuse to start a second brain. Two windows on this origin would otherwise
-  // each mint their own Ultravox call and bill twice for one robot.
   const holder = brainLockHolder();
   if (holder && holder !== CLIENT_ID) {
     logAction("another window already owns the brain — not starting a second call");
     setStatus("error", "brain already running in another window");
-    transcriptSet("bot", "(Another tab is already running the robot. Use that one, or power it off there first — two live calls would bill twice.)");
+    transcriptSet("bot", "(Another tab is already running the robot. Use that one, or power it off there first.)");
     botLine = null;
     return;
   }
   claimBrainLock();
   markActivity();
 
-  // Start each session with a clean slate of faces: this is a demo robot that
-  // is meant to meet people fresh, not accumulate strangers across restarts.
   await peopleStore.clearAll();
   await faceEngine.refreshMatcher();
 
-  // Reuse an existing sessionId if present, so a page refresh keeps appending
-  // to the same conversation log instead of starting a new file.
   let sessionId = sessionStorage.getItem("robot_session_id");
   if (!sessionId) {
     const pad = (n) => String(n).padStart(2, "0");
@@ -850,17 +832,13 @@ async function powerOn() {
   await connect();
 }
 
-// Which brain the server says we may use. Fetched once at boot so a missing
-// Ultravox key skips straight to nvidia instead of burning a failed call.
-let serverMode = { mode: "auto", ultravox_configured: true, nvidia_configured: true };
-let forcedBrain = null;   // dashboard override: "ultravox" | "nvidia" | null
+let serverMode = { mode: "nvidia", nvidia_configured: true };
 
 async function loadServerMode() {
   try {
     const res = await fetch("/api/mode");
     if (res.ok) serverMode = await res.json();
     logAction(`brain policy: ${serverMode.mode}`
-      + (serverMode.ultravox_configured ? "" : " (no ultravox key)")
       + (serverMode.nvidia_configured ? "" : " (no nvidia key)"));
   } catch (e) {
     console.warn("could not read /api/mode:", e);
@@ -870,30 +848,9 @@ async function loadServerMode() {
 async function connect() {
   const gen = ++sessionGen;
   setStatus("connecting", "waking up…");
-
-  const want = forcedBrain || serverMode.mode || "auto";
-  // ultravox_enabled=false is the server switching the brain off outright, not
-  // a missing key. Checked separately so the reason on screen is the true one.
-  const ultravoxOff = serverMode.ultravox_enabled === false;
-  const canUltravox = !ultravoxOff && serverMode.ultravox_configured !== false;
   const canNvidia = serverMode.nvidia_configured !== false;
-
-  if (want === "nvidia") {
-    if (!canNvidia) return brainUnavailable("NVIDIA_API_KEY is not configured");
-    return runNvidiaMode(gen);
-  }
-
-  if (!canUltravox) {
-    if (!canNvidia) return brainUnavailable("no brain configured — set NVIDIA_API_KEY in .env");
-    // Covers a stale dashboard asking for "ultravox" explicitly: the request is
-    // honoured as NVIDIA rather than failing, because refusing to wake up is a
-    // worse answer than waking up on the brain that actually exists.
-    return runNvidiaMode(gen, ultravoxOff ? "Ultravox is disabled" : "no Ultravox key");
-  }
-
-  // "auto" falls back to nvidia if the Ultravox call can't be created (an
-  // exhausted subscription is the usual cause); "ultravox" reports and stops.
-  await runUltravoxMode(gen, want === "auto" && canNvidia);
+  if (!canNvidia) return brainUnavailable("NVIDIA_API_KEY is not configured");
+  return runNvidiaMode(gen);
 }
 
 function brainUnavailable(reason) {
@@ -906,19 +863,15 @@ function brainUnavailable(reason) {
 function maybeReconnect(reason) {
   if (!state.powerOn) return;
 
-  // Every Ultravox reconnect mints a NEW billable call, so the generous retry
-  // budget that suits a plain websocket is the wrong shape here.
-  const budget = brainName === "ultravox" ? 2 : MAX_RETRIES;
-
   retries += 1;
-  if (retries > budget) {
+  if (retries > MAX_RETRIES) {
     teardownMedia();
     releaseBrainLock();
     setStatus("error", `link lost: ${reason}`);
-    logAction(`brain gave up after ${budget} ${budget === 1 ? "retry" : "retries"}: ${reason}`);
+    logAction(`brain gave up after ${MAX_RETRIES} retries: ${reason}`);
     return;
   }
-  setStatus("connecting", `reconnecting (${retries}/${budget})…`);
+  setStatus("connecting", `reconnecting (${retries}/${MAX_RETRIES})…`);
   logAction(`brain link dropped (${reason}); reconnecting in ${RETRY_DELAY_MS / 1000}s`);
   teardownMedia();
   const gen = sessionGen;
@@ -931,36 +884,9 @@ function teardownMedia() {
   currentVolume = 0;
   publishSpeaking(true);
   teardownNvidia();
-
-  if (lipSyncTimer) {
-    clearInterval(lipSyncTimer);
-    lipSyncTimer = null;
-  }
-  if (player) {
-    // SpeakerPlayer owns its AudioContext; closing it releases the analyser
-    // graph, which otherwise leaks a context per reconnect until Chrome caps us.
-    try { player._ctx?.close(); } catch (e) {}
-    player = null;
-  }
 }
 
-/**
- * Silence every possible audio source, now and for the next couple of seconds.
- *
- * Power Off used to leave the robot talking, and there are three separate
- * reasons why, all of which need handling together:
- *   1. joinCall() may still be in flight — the call then CONNECTS after power
- *      off and starts playing, so leaving must target the session object we
- *      kept a handle on, not just the current `session`.
- *   2. Ultravox injects its own <audio> element; if leaveCall throws or races,
- *      that element keeps playing the downlink.
- *   3. Chrome's speechSynthesis (the NVIDIA brain) can resume a queued
- *      utterance after a single cancel().
- * Hence: kill it repeatedly on a short schedule instead of once.
- */
 function silenceEverything() {
-  // Web Speech: stop listening AND stop talking. Chrome can resume a queued
-  // utterance after a single cancel(), which is why this runs on a schedule.
   nvActive = false;
   if (nvRec) {
     try { nvRec.onend = null; nvRec.onresult = null; nvRec.onerror = null; } catch (e) {}
@@ -968,42 +894,17 @@ function silenceEverything() {
     nvRec = null;
   }
   try { window.speechSynthesis.cancel(); } catch (e) {}
-
-  for (const s of [session, lastUvSession]) {
-    if (!s) continue;
-    try { s.leaveCall?.(); } catch (e) {}
-  }
-
-  for (const el of document.querySelectorAll("audio")) {
-    try {
-      el.pause();
-      el.muted = true;
-      el.srcObject?.getTracks?.().forEach((t) => t.stop());
-      el.srcObject = null;
-      el._lipSyncHooked = false;
-    } catch (e) { /* element already gone */ }
-  }
 }
 
 function powerOff() {
-  sessionGen++; // invalidate all in-flight callbacks
-  // Clear this BEFORE any teardown: every restart guard reads it, and leaving
-  // it true during shutdown is what let the mic and the voice come back.
+  sessionGen++;
   state.powerOn = false;
 
   teardownNvidia();
   silenceEverything();
   session = null;
-  window.activeUltravoxSession = null;
   brainName = "none";
   relay.publish("brain", { brain: "none" });
-
-  // Catch a call that was still connecting when Power Off landed: its <audio>
-  // element does not exist yet, so one sweep cannot possibly find it.
-  const gen = sessionGen;
-  for (const delay of [250, 800, 2000]) {
-    setTimeout(() => { if (gen === sessionGen) silenceEverything(); }, delay);
-  }
 
   clearInterval(motionDriveTimer);
   motionDriveTimer = null;
@@ -1013,8 +914,6 @@ function powerOff() {
   teardownMedia();
   releaseBrainLock();
 
-  // Clear the session id on a deliberate power-off so the next boot starts a
-  // fresh log; a refresh (which does not call this) keeps appending.
   sessionStorage.removeItem("robot_session_id");
   currentSessionId = null;
 
@@ -1367,27 +1266,7 @@ bootCamera();
 // is reported up front instead of as a failed call.
 loadServerMode();
 
-// Dashboard brain override — lets you force the NVIDIA brain without editing
-// .env, which is what you want when Ultravox quota dies mid-demo.
-relay.on("set_brain", (payload) => {
-  const want = payload?.brain === "ultravox" || payload?.brain === "nvidia" ? payload.brain : null;
-  forcedBrain = want;
-  logAction(`brain override → ${want || "auto"}`);
-  if (state.powerOn) {
-    powerOff();
-    setTimeout(powerOn, 600);
-  }
-});
-
-
-
-// ----------------------------------------------------------
-// Ultravox tool schema
-//
-// tools.js is written in the Gemini dialect (uppercase "OBJECT"/"STRING").
-// Ultravox validates against strict JSON Schema, so the types are lowercased
-// and the whole parameter object is handed over as one body parameter.
-// ----------------------------------------------------------
+// JSON Schema converter for tool definitions
 function toJsonSchema(node) {
   if (Array.isArray(node)) return node.map(toJsonSchema);
   if (!node || typeof node !== "object") return node;
@@ -1402,301 +1281,14 @@ function toJsonSchema(node) {
     } else if (key === "items") {
       out.items = toJsonSchema(value);
     } else {
-      out[key] = value; // enum / description / required pass through unchanged
+      out[key] = value;
     }
   }
   return out;
 }
 
-function getUltravoxTools() {
-  return buildTools()[0].functionDeclarations.map((t) => {
-    const schema = toJsonSchema(t.parameters || { type: "object", properties: {} });
-    const hasParams = schema.properties && Object.keys(schema.properties).length > 0;
-
-    return {
-      temporaryTool: {
-        modelToolName: t.name,
-        description: t.description,
-        // A no-arg tool (stop_motion, stop_gesture) must not declare a required
-        // parameter — an empty-object schema marked required is rejected, and
-        // that takes every tool in the batch down with it.
-        ...(hasParams ? {
-          dynamicParameters: [
-            { name: "args", location: "PARAMETER_LOCATION_BODY", schema, required: true },
-          ],
-        } : {}),
-        client: {},
-      },
-    };
-  });
-}
-
-// Guards against re-writing the same settled turn to the conversation log on
-// every transcript revision.
-let lastLoggedTranscript = "";
-
-async function runUltravoxMode(gen, allowFallback = false) {
-  brainName = "ultravox";
-  // SpeakerPlayer is used purely for its AudioContext + AnalyserNode: Ultravox
-  // plays the audio itself through its own <audio> element, and we tap that
-  // stream to get a real speech level for lip-sync.
-  player = new SpeakerPlayer({ onSpeaking: () => {} });
-  await player.resume();
-
-  const uvSession = new UltravoxSession();
-  session = uvSession;
-  lastUvSession = uvSession;
-  window.activeUltravoxSession = uvSession;
-
-  // ---- Tool dispatch: one handler per declared tool, four destinations ----
-  const allTools = buildTools()[0].functionDeclarations;
-  for (const t of allTools) {
-    uvSession.registerToolImplementation(t.name, async (args) => {
-      let parsedArgs = args;
-      if (typeof parsedArgs === "string") {
-        try { parsedArgs = JSON.parse(parsedArgs); } catch (e) { parsedArgs = {}; }
-      }
-      parsedArgs = parsedArgs || {};
-      // getUltravoxTools() declares a single body parameter named "args", so
-      // the model hands the real arguments back nested one level down.
-      if (parsedArgs.args) parsedArgs = parsedArgs.args;
-
-      let result;
-      try {
-        if (UI_TOOLS.has(t.name)) result = executeUiTool(t.name, parsedArgs);
-        else if (BODY_TOOLS.has(t.name)) result = executeBodyTool(t.name, parsedArgs);
-        else if (PEOPLE_TOOLS.has(t.name)) result = await executePeopleTool(t.name, parsedArgs);
-        else result = robot.execute(t.name, parsedArgs);
-      } catch (e) {
-        // A throwing tool would stall the turn; report it as data instead.
-        console.error(`tool ${t.name} threw:`, e);
-        result = { status: "error", reason: String(e?.message || e) };
-      }
-
-      // Ultravox expects a string back from a client tool; handing it a raw
-      // object loses the result and can stall the turn.
-      return typeof result === "string" ? result : JSON.stringify(result ?? { status: "ok" });
-    });
-  }
-
-  // ---- Connection status ----
-  // The SDK's statuses are disconnected | disconnecting | connecting | idle |
-  // listening | thinking | speaking. There is NO "connected" — the old check
-  // for it never matched, so the robot sat on "Connecting…" for the whole call,
-  // lip-sync was never hooked and the retry counter never reset.
-  const LIVE_STATES = new Set(["idle", "listening", "thinking", "speaking"]);
-  let uvLive = false;
-
-  uvSession.addEventListener("status", () => {
-    if (gen !== sessionGen) return;
-    const s = uvSession.status;
-
-    if (LIVE_STATES.has(s)) {
-      if (!uvLive) {
-        uvLive = true;
-        retries = 0;
-        logAction("online — listening (Ultravox realtime voice)");
-        setMedia(true, camStream ? "Voice + camera" : "Voice only");
-        relay.publish("brain", { brain: "ultravox" });
-        hookLipSync(uvSession);
-      }
-      setStatus("online",
-        s === "speaking" ? "Speaking" : s === "thinking" ? "Thinking" : "Ultravox Live");
-
-      // Taking the speaking flag straight from the SDK is more reliable than
-      // thresholding the analyser, and it drives the mouth on both faces.
-      const speaking = s === "speaking";
-      if (speaking !== state.speaking) {
-        state.speaking = speaking;
-        els.speakingDot?.classList.toggle("active", speaking);
-        publishSpeaking(true);
-      }
-      // Any real turn counts as activity for the idle watchdog.
-      if (s === "listening" || s === "thinking") markActivity();
-    } else if (s === "disconnected") {
-      uvLive = false;
-      maybeReconnect("Ultravox session disconnected");
-    }
-  });
-
-  // ---- Transcripts ----
-  uvSession.addEventListener("transcripts", () => {
-    if (gen !== sessionGen) return;
-    const transcripts = uvSession.transcripts;
-    if (!transcripts) return;
-
-    // Rebuilt rather than appended: Ultravox revises the in-flight entry in
-    // place as recognition firms up, so appending would duplicate text.
-    els.transcript.innerHTML = "";
-    let lastRole = null, lastText = "", lastUserText = "";
-
-    for (const t of transcripts) {
-      const role = t.speaker === "user" ? "user" : "bot";
-      const div = document.createElement("div");
-      div.className = `line ${role}`;
-      const b = document.createElement("b");
-      b.textContent = role === "user" ? "You: " : "Robot: ";
-      div.appendChild(b);
-      const span = document.createElement("span");
-      span.textContent = t.text;
-      div.appendChild(span);
-      els.transcript.appendChild(div);
-
-      lastRole = role;
-      lastText = t.text;
-      if (role === "user") lastUserText = t.text;
-    }
-    els.transcript.scrollTop = els.transcript.scrollHeight;
-
-    if (lastUserText) markActivity();   // keeps the idle watchdog at bay
-
-    if (lastRole) {
-      relay.publish("transcript", { role: lastRole, text: lastText, isNew: false });
-      // Drive the face off the words as they arrive, so the expression lands
-      // with the sentence instead of trailing it.
-      if (lastRole === "bot") autoExpressFromSpeech(lastText);
-      else autoExpressFromUser(lastText);
-      // Persist only settled turns; the in-flight one keeps being revised.
-      const settled = transcripts.filter((t) => t.isFinal);
-      const newest = settled[settled.length - 1];
-      if (newest && newest.text !== lastLoggedTranscript) {
-        lastLoggedTranscript = newest.text;
-        postLog("conversation", {
-          role: newest.speaker === "user" ? "user" : "robot",
-          text: newest.text,
-        });
-      }
-    }
-  });
-
-  logAction("connecting -> Ultravox (creating call)");
-
-  try {
-    // The API key never reaches the browser: our FastAPI backend mints the
-    // call server-side and returns only the single-use joinUrl.
-    const response = await fetch("/api/ultravox", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        systemPrompt: SYSTEM_PROMPT,
-        model: ULTRAVOX_MODEL,
-        voice: VOICE_NAME,
-        selectedTools: getUltravoxTools(),
-      }),
-    });
-
-    if (!response.ok) {
-      const errData = await response.json().catch(() => ({}));
-      // 429 is our own quota guard, not Ultravox rejecting us. Falling back to
-      // the other brain here would be wrong — the right answer is "wait".
-      if (response.status === 429) {
-        session = null;
-        window.activeUltravoxSession = null;
-        teardownMedia();
-        releaseBrainLock();
-        setStatus("offline", "");
-        logAction(`quota guard: ${errData.error || "call minted too recently"}`);
-        transcriptSet("bot", `(${errData.error || "A call was just created — wait a few seconds before powering on again."})`);
-        botLine = null;
-        return;
-      }
-      throw new Error(errData.error || response.statusText);
-    }
-
-    const callData = await response.json();
-    if (!callData.joinUrl) throw new Error("backend returned no joinUrl");
-    if (gen !== sessionGen) return;   // powered off while the call was minting
-
-    await uvSession.joinCall(callData.joinUrl);
-
-    // Power Off can land while joinCall is in flight. Without this the call
-    // finishes connecting to a session nobody wants and starts talking.
-    if (gen !== sessionGen) {
-      try { uvSession.leaveCall?.(); } catch (e) {}
-      silenceEverything();
-      return;
-    }
-    if (state.muted) { try { uvSession.muteMic(); } catch (e) {} }
-  } catch (e) {
-    session = null;
-    window.activeUltravoxSession = null;
-    teardownMedia();
-    const reason = String(e?.message || e);
-    logAction(`Ultravox unavailable: ${reason}`);
-
-    // An exhausted subscription is the common case ("Set up your subscription
-    // to make more calls"), and it reads identically to a broken key. Rather
-    // than leaving the robot mute, hand over to the NVIDIA brain — but SAY so,
-    // both in the log and on screen, so nobody debugs the wrong pipeline.
-    const quota = /subscription|quota|billing|limit|payment/i.test(reason);
-    if (allowFallback && gen === sessionGen) {
-      const why = quota ? "Ultravox out of quota" : "Ultravox unreachable";
-      transcriptSet("bot", `(${why} — switching to the NVIDIA brain. Slightly slower, everything else works.)`);
-      botLine = null;
-      return runNvidiaMode(gen, why);
-    }
-
-    setStatus("error", reason);
-    transcriptSet("bot", quota
-      ? `(Ultravox says the subscription is out of calls. Set ROBOT_MODE=nvidia in .env to use the NVIDIA brain instead, or renew the plan.)`
-      : `(voice brain unavailable — ${reason}. Check ULTRAVOX_API_KEY in .env, then power on again.)`);
-    botLine = null;
-  }
-}
-
-// Ultravox injects its own <audio> element for the WebRTC downlink. Tapping
-// that stream (rather than the element) keeps the browser's echo cancellation
-// intact — routing it through a MediaElementSource made the mic hear the robot
-// and wrecked speaker identification.
-let lipSyncTimer = null;
-function hookLipSync(uvSession) {
-  setTimeout(() => {
-    if (session !== uvSession || !player?._ctx) return;
-    for (const el of document.querySelectorAll("audio")) {
-      if (!el.srcObject || el._lipSyncHooked) continue;
-      if (!el.srcObject.getAudioTracks?.().length) continue;
-      try {
-        el._lipSyncHooked = true;
-        const srcNode = player._ctx.createMediaStreamSource(el.srcObject);
-        srcNode.connect(player._analyser);
-        // Deliberately NOT connected to destination — the <audio> element is
-        // still doing the playback, and doubling it would echo.
-      } catch (err) {
-        console.warn("Could not hook Ultravox audio for lip-sync:", err);
-      }
-    }
-
-    clearInterval(lipSyncTimer);
-    lipSyncTimer = setInterval(() => {
-      if (session !== uvSession) {
-        clearInterval(lipSyncTimer);
-        lipSyncTimer = null;
-        return;
-      }
-      const level = player?.getLevel?.() ?? 0;
-      currentVolume = level;
-      const speaking = level > 0.05;
-      if (speaking !== state.speaking) {
-        state.speaking = speaking;
-        els.speakingDot?.classList.toggle("active", speaking);
-        publishSpeaking(true);
-      } else if (speaking) {
-        publishSpeaking();      // keep the simulator's mouth moving in step
-      }
-    }, 60);
-  }, 900);
-}
-
 // ============================================================
-// NVIDIA voice brain — the fallback that needs no Ultravox quota.
-//
-// browser SpeechRecognition -> /api/chat (NVIDIA, with tool calling)
-//   -> tools run through the SAME dispatch as Ultravox
-//   -> browser speechSynthesis
-//
-// Turn-based rather than realtime, so it is slower and barge-in is coarser.
-// It exists because Ultravox quota runs out mid-demo and a robot that can't
-// talk at all is worse than one that talks with a beat of latency.
+// NVIDIA voice brain — browser SpeechRecognition + NVIDIA chat + browser speechSynthesis
 // ============================================================
 
 /** tools.js is in the Gemini dialect; NVIDIA wants OpenAI function specs. */

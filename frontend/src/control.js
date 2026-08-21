@@ -193,60 +193,33 @@ els.camToggleBtn.addEventListener('click', () => {
 });
 
 // ---------------- Voice brain selection ----------------
-// "auto" tries Ultravox and falls back to Web Speech when the subscription is
-// out of calls. The explicit buttons exist because that failure happens
-// mid-demo, and editing .env + restarting is not an option at that moment.
 els.brainBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
         els.brainBtns.forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
-        const brain = btn.dataset.brain;
-        relay.publish('set_brain', { brain: brain === 'auto' ? null : brain });
+        relay.publish('set_brain', { brain: 'nvidia' });
     });
 });
 
 const BRAIN_LABEL = {
-    ultravox: 'Ultravox realtime',
     nvidia: 'Web Speech + NVIDIA',
     none: 'no brain',
 };
 relay.on('brain', (payload) => {
     const b = payload?.brain || 'none';
     els.brainText.textContent = BRAIN_LABEL[b] || b;
-    els.brainPill.dataset.state =
-        b === 'none' ? 'offline' : b === 'ultravox' ? 'online' : 'speaking';
+    els.brainPill.dataset.state = b === 'none' ? 'offline' : 'online';
 });
 
-// Show the server's policy before anything is powered on, so a missing key is
-// visible up front rather than as a failed call.
 (async () => {
     try {
         const res = await fetch('/api/mode');
         if (!res.ok) return;
         const m = await res.json();
-
-        // Ultravox switched off server-side: drop the buttons that would select
-        // it rather than leaving them to fail. A control that cannot work is
-        // worse than no control -- especially mid-demo, which is when someone
-        // reaches for the brain switch in the first place.
-        if (m.ultravox_enabled === false) {
-            [...els.brainBtns].forEach((b) => {
-                if (b.dataset.brain !== 'nvidia') b.remove();
-            });
-            els.brainBtns = document.querySelectorAll('.brain-btn');
-        }
-
         const notes = [];
-        if (m.ultravox_enabled === false) notes.push('ultravox off');
-        else if (!m.ultravox_configured) notes.push('no ultravox key');
         if (!m.nvidia_configured) notes.push('no nvidia key');
         els.modeNote.textContent =
             `brain policy ${m.mode}${notes.length ? ` · ${notes.join(' · ')}` : ''} · ${m.nvidia_model}`;
-        const match = [...els.brainBtns].find((b) => b.dataset.brain === m.mode);
-        if (match) {
-            els.brainBtns.forEach((b) => b.classList.remove('active'));
-            match.classList.add('active');
-        }
     } catch (e) { /* dashboard still works without it */ }
 })();
 

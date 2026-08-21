@@ -1,10 +1,6 @@
-// ============================================================
-// Robot cognitive core — configuration + persona.
-//
-// NVIDIA is the only brain: browser SpeechRecognition for ears, NVIDIA chat
+// NVIDIA is the sole brain: browser SpeechRecognition for ears, NVIDIA chat
 // completions with real tool calling for thought, browser speechSynthesis for
-// voice. Ultravox is switched off in .env (ULTRAVOX_ENABLED=false) and its
-// settings below are kept only so it can be turned back on.
+// voice.
 //
 // Secrets come from .env (VITE_* vars are the only ones the browser bundle can
 // see; anything else stays server-side).
@@ -15,12 +11,7 @@
 // per-turn context to ~4.7k tokens. On a small model that was enough to lose
 // the thread of a one-word greeting and start inventing topics.
 
-// ---------------- Ultravox ----------------
-// There is deliberately no API key here. The browser asks our own backend for
-// a call and gets back a single-use joinUrl; referencing VITE_ULTRAVOX_API_KEY
-// would bake the real key into the shipped bundle for anyone to read.
-export const ULTRAVOX_MODEL = import.meta.env.VITE_ULTRAVOX_MODEL ?? "fixie-ai/ultravox";
-export const VOICE_NAME = import.meta.env.VITE_ULTRAVOX_VOICE ?? "Mark";
+export const VOICE_NAME = import.meta.env.VITE_VOICE_NAME ?? "Kore";
 
 // Audio sample rates for the local mic/speaker helpers in audio.js.
 export const SEND_SAMPLE_RATE = 16000;

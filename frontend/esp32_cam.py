@@ -148,6 +148,62 @@ class Esp32Cam:
         if not self.snapshot_url:
             self.snapshot_url = _candidate_url(self.host, SNAPSHOT_CANDIDATES[0])
 
+    async def relocate(self, session: aiohttp.ClientSession) -> bool:
+        """Hunt for the camera on the local subnet after its address changed.
+
+        The ESP32 takes a DHCP lease from the Windows hotspot and does not keep
+        the same one across reboots -- this host has already been .13, .59 and
+        .190. Every one of those changes looked like "the camera is broken"
+        from the dashboard, so rather than making someone re-read the ARP table
+        and edit .env again, find it.
+
+        Only the hotspot's own /24 is swept, and only for a root page that
+        looks like the camera sketch, so this cannot wander onto anything else
+        on the network.
+        """
+        base = re.match(r"https?://(\d+)\.(\d+)\.(\d+)\.(\d+)", self.host or "")
+        if not base:
+            return False
+        prefix = ".".join(base.group(1, 2, 3))
+
+        async def looks_like_camera(ip: str) -> bool:
+            url = f"http://{ip}"
+            try:
+                async with session.get(url + "/", timeout=aiohttp.ClientTimeout(total=1.5)) as resp:
+                    if resp.status != 200:
+                        return False
+                    html = (await resp.text(errors="ignore")).lower()
+                    # The sketch's page links its own stream and still image.
+                    return "stream" in html or "capture" in html
+            except Exception:
+                return False
+
+        candidates = [f"{prefix}.{i}" for i in range(2, 255)]
+        sem = asyncio.Semaphore(64)
+
+        async def check(ip):
+            async with sem:
+                return ip if await looks_like_camera(ip) else None
+
+        for coro in asyncio.as_completed([check(ip) for ip in candidates]):
+            found = await coro
+            if not found:
+                continue
+            new_host = f"http://{found}"
+            if new_host == self.host:
+                return False
+            print(f"[Camera] moved: {self.host} -> {new_host} (found by subnet scan)")
+            self.host = new_host
+            # Both URLs are re-derived even when .env pinned them, because a
+            # pinned URL carries the address we just proved wrong. .env still
+            # decides the *paths*; discover() re-reads them from the new host.
+            self.stream_url = None
+            self.snapshot_url = None
+            await self.discover(session, force=True)
+            self.last_error = None
+            return True
+        return False
+
     async def _probe_stream_url(self, session: aiohttp.ClientSession) -> Optional[str]:
         """Return the first candidate that actually yields JPEG bytes.
 
@@ -228,6 +284,8 @@ class Esp32Cam:
     # ------------------------------------------------------------------
     async def _read_loop(self) -> None:
         backoff = RECONNECT_MIN_S
+        # One relocation sweep per read loop; reset once frames flow again.
+        relocated = False
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=6, sock_read=15)
 
         async with aiohttp.ClientSession() as session:
@@ -242,13 +300,26 @@ class Esp32Cam:
                         found = await self._probe_stream_url(session)
                         if found and found != url:
                             self.stream_url = found
-                            await self._pump(session, found)
+                            ok = await self._pump(session, found)
+
+                    if not ok and not relocated:
+                        # No path on this host works. Before settling into a
+                        # reconnect loop against an address nobody is answering,
+                        # check whether the camera simply took a new DHCP lease.
+                        # Once per read-loop only: it is a subnet sweep, not
+                        # something to run on every backoff tick.
+                        relocated = True
+                        if await self.relocate(session):
+                            ok = await self._pump(session, self.stream_url)
+
                     backoff = RECONNECT_MIN_S
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
                     self.last_error = f"{type(e).__name__}: {e}"
                 finally:
+                    if self.frames_seen:
+                        relocated = False   # it worked once; allow a fresh hunt
                     self.connected = False
 
                 if not self._subscribers:

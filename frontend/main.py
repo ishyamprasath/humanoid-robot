@@ -61,175 +61,21 @@ load_env(os.path.join(parent_dir, ".env"))
 load_env(os.path.join(ROOT_DIR, ".env"))
 
 # =====================================================================
-# Voice brains.
-#
-#   ultravox — realtime speech-to-speech over WebRTC. Best experience:
-#              natural barge-in, sub-second turns. Needs a live subscription.
-#   nvidia   — browser SpeechRecognition -> NVIDIA chat completions (with real
-#              tool calling) -> browser speechSynthesis. Slower and turn-based,
-#              but it runs on the NVIDIA key alone.
-#   auto     — try Ultravox, fall back to nvidia if the call can't be created.
-#              This is the default because Ultravox quota runs out mid-demo.
-#
-# Gemini Live and the old local-LLM mode are gone. Two brains is the limit: the
-# earlier three-brain setup meant a failure in one silently became a different
-# one, which is exactly why the fallback here is explicit and announced on
-# screen rather than silent.
+# Voice brain — NVIDIA (browser SpeechRecognition + NVIDIA chat + browser speechSynthesis).
 # =====================================================================
-VALID_MODES = ("ultravox", "nvidia", "auto")
-
-# Ultravox is switched OFF at the source. The code below is left exactly as it
-# was -- minting, quota guards, the client session -- so it can be switched back
-# on with one line, but with this false nothing can reach it: /api/mode reports
-# the key as absent, /api/ultravox refuses, and every mode collapses to nvidia.
-# The brain is now: browser SpeechRecognition -> NVIDIA chat completions with
-# real tool calling -> browser speechSynthesis.
-ULTRAVOX_ENABLED = str(
-    ENV_VARS.get("ULTRAVOX_ENABLED") or os.environ.get("ULTRAVOX_ENABLED") or "false"
-).strip().lower() in ("1", "true", "yes", "on")
-# Defaults to nvidia: the Ultravox subscription keeps hitting "Set up your
-# subscription to make more calls", and a brain that always works beats a
-# better brain that intermittently doesn't.
-ROBOT_MODE = (ENV_VARS.get("ROBOT_MODE") or os.environ.get("ROBOT_MODE") or "nvidia").lower()
-if ROBOT_MODE not in VALID_MODES:
-    print(f"[Robot] WARNING: ROBOT_MODE={ROBOT_MODE!r} is not one of {VALID_MODES}; using 'auto'.")
-    ROBOT_MODE = "auto"
-
-# With Ultravox off there is only one brain, so "auto" and "ultravox" would both
-# be lies. Collapse them here rather than in the client: the browser asks the
-# server which brains exist, and a single answer keeps the two in agreement.
-if not ULTRAVOX_ENABLED and ROBOT_MODE != "nvidia":
-    print(f"[Robot] ULTRAVOX_ENABLED=false — forcing mode {ROBOT_MODE!r} -> 'nvidia'")
-    ROBOT_MODE = "nvidia"
-
-ULTRAVOX_MODEL = ENV_VARS.get("ULTRAVOX_MODEL") or "fixie-ai/ultravox"
-ULTRAVOX_VOICE = ENV_VARS.get("ULTRAVOX_VOICE") or "Mark"
-
-# =====================================================================
-# Quota guards.
-#
-# An Ultravox call bills for as long as it stays open, and the two ways to
-# waste a plan are (a) a forgotten tab holding a live call and (b) something
-# minting calls in a loop. Both are handled here rather than trusted to the
-# client, because the client is the thing that might be looping.
-# =====================================================================
-ULTRAVOX_MAX_DURATION = ENV_VARS.get("ULTRAVOX_MAX_DURATION") or "600s"
-ULTRAVOX_IDLE_HANGUP = int(ENV_VARS.get("ULTRAVOX_IDLE_HANGUP") or 45)
-
-# Minimum seconds between two call creations. A reconnect storm or a double
-# Power On click would otherwise mint a call per attempt.
-MINT_MIN_INTERVAL = 6.0
-_mint_state = {"last": 0.0, "count": 0}
+ROBOT_MODE = "nvidia"
 
 print(f"[Robot] Unified Robot Backend starting up — mode={ROBOT_MODE}")
 
 
 @app.get("/api/mode")
 async def get_mode():
-    """Which brains the client may use. Lets the face device skip Ultravox
-    entirely when it isn't configured, instead of failing a call to find out."""
+    """Which brain the client uses (NVIDIA)."""
     return {
         "mode": ROBOT_MODE,
-        # Reported false while the switch is off even though the key is still in
-        # .env, because this is the flag the client uses to decide whether to try
-        # a call at all. "Configured" here means "usable", not "present".
-        "ultravox_configured": ULTRAVOX_ENABLED and bool(
-            ENV_VARS.get("ULTRAVOX_API_KEY") or ENV_VARS.get("VITE_ULTRAVOX_API_KEY")),
-        "ultravox_enabled": ULTRAVOX_ENABLED,
         "nvidia_configured": bool(ENV_VARS.get("NVIDIA_API_KEY") or os.environ.get("NVIDIA_API_KEY")),
-        "ultravox_model": ULTRAVOX_MODEL,
         "nvidia_model": ENV_VARS.get("NVIDIA_MODEL") or "nvidia/nemotron-3.5-lightning-30b-a3b",
-        "ultravox_max_duration": ULTRAVOX_MAX_DURATION,
-        "ultravox_idle_hangup_s": ULTRAVOX_IDLE_HANGUP,
-        "calls_minted": _mint_state["count"],
     }
-
-
-@app.post("/api/ultravox")
-async def create_ultravox_call(request: Request):
-    """Mint an Ultravox call server-side.
-
-    The API key deliberately never reaches the browser — the client only ever
-    receives the single-use joinUrl this returns.
-    """
-    # Hard stop before anything is minted or billed. Left as an early return so
-    # the whole implementation below stays readable and reversible.
-    if not ULTRAVOX_ENABLED:
-        return JSONResponse(status_code=503, content={
-            "error": "Ultravox is disabled — the NVIDIA brain is the only one in use. "
-                     "Set ULTRAVOX_ENABLED=true in .env to turn it back on."
-        })
-
-    try:
-        data = await request.json()
-        system_prompt = data.get("systemPrompt", "")
-        model = data.get("model") or ULTRAVOX_MODEL
-        voice = data.get("voice") or ULTRAVOX_VOICE
-
-        api_key = ENV_VARS.get("ULTRAVOX_API_KEY") or ENV_VARS.get("VITE_ULTRAVOX_API_KEY", "")
-        if not api_key:
-            return JSONResponse(status_code=400, content={
-                "error": "ULTRAVOX_API_KEY not found — add it to .env and restart the server"
-            })
-
-        # Rate limit. Nothing legitimate needs two calls within a few seconds,
-        # and a client retry loop could otherwise chew through the plan in
-        # under a minute.
-        now = asyncio.get_event_loop().time()
-        since = now - _mint_state["last"]
-        if since < MINT_MIN_INTERVAL:
-            wait = round(MINT_MIN_INTERVAL - since, 1)
-            print(f"[Ultravox] mint refused — only {round(since, 1)}s since the last call")
-            return JSONResponse(status_code=429, content={
-                "error": f"call was created {round(since, 1)}s ago; wait {wait}s "
-                         f"(quota guard, not an Ultravox error)"
-            })
-
-        url = "https://api.ultravox.ai/api/calls"
-        headers = {"X-API-Key": api_key, "Content-Type": "application/json"}
-        payload = {
-            "systemPrompt": system_prompt,
-            "model": model,
-            # Hard ceiling: a tab left open overnight cannot bill overnight.
-            "maxDuration": ULTRAVOX_MAX_DURATION,
-            # Ultravox hangs up on its own after silence. This is the single
-            # most effective quota guard, because it does not depend on the
-            # browser still being alive to notice.
-            "inactivityMessages": [
-                {"duration": f"{ULTRAVOX_IDLE_HANGUP}s",
-                 "message": "Still there?"},
-                {"duration": "15s",
-                 "message": "I'll go quiet for now — say hey when you need me.",
-                 "endBehavior": "END_BEHAVIOR_HANG_UP_SOFT"},
-            ],
-            # Nothing here needs a recording, and not storing one is both
-            # cheaper and less to explain.
-            "recordingEnabled": False,
-        }
-
-        selected_tools = data.get("selectedTools")
-        if selected_tools:
-            payload["selectedTools"] = selected_tools
-        if voice:
-            payload["voice"] = voice
-
-        async with aiohttp.ClientSession() as session:
-            async with session.post(url, headers=headers, json=payload) as resp:
-                body = await resp.text()
-                if resp.status not in (200, 201):
-                    print(f"[Ultravox] call creation failed ({resp.status}): {body[:400]}")
-                    return JSONResponse(status_code=resp.status,
-                                        content={"error": f"Ultravox API error: {body}"})
-                result = json.loads(body)
-                _mint_state["last"] = now
-                _mint_state["count"] += 1
-                print(f"[Ultravox] call #{_mint_state['count']} created · id={result.get('callId')} "
-                      f"model={model} voice={voice} tools={len(selected_tools or [])} "
-                      f"maxDuration={ULTRAVOX_MAX_DURATION} idleHangup={ULTRAVOX_IDLE_HANGUP}s")
-                return result
-    except Exception as e:
-        print(f"[Ultravox] call creation raised: {e}")
-        return JSONResponse(status_code=500, content={"error": str(e)})
 
 
 # =====================================================================
