@@ -56,15 +56,18 @@
     <!-- ─────────── column 1: what it sees, what it does ─────────── -->
     <div class="col">
       <section class="card cam-card">
-        <div class="card-head">
+        <div class="card-head" style="gap: 8px; flex-wrap: wrap;">
           <span class="t-label">Vision</span>
-          <span class="t-sub" id="camNote">from the display device</span>
+          <div style="display: flex; gap: 4px; margin-left: auto; align-items: center;">
+            <input type="text" id="camIpInput" class="input sm" placeholder="ESP32 IP (e.g. 192.168.137.160)" style="width: 155px; padding: 2px 6px; font-size: 11px; height: 24px;" />
+            <button id="camIpBtn" type="button" class="btn sm" style="padding: 2px 8px; font-size: 11px; height: 24px;">Connect</button>
+          </div>
         </div>
         <div class="cam-frame">
           <video id="remoteVideo" autoplay playsinline muted></video>
           <div class="cam-placeholder" id="camPlaceholder">
             <span>No camera stream</span>
-            <small>Power on the display device</small>
+            <small id="camPlaceholderSub">Enter IP above to connect ESP32-CAM</small>
           </div>
         </div>
       </section>

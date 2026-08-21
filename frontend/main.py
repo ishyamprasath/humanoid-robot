@@ -6,7 +6,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 from fastapi import FastAPI, Request, WebSocket
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -96,7 +96,14 @@ ULTRAVOX_IDLE_HANGUP = int(ENV_VARS.get("ULTRAVOX_IDLE_HANGUP") or 45)
 MINT_MIN_INTERVAL = 6.0
 _mint_state = {"last": 0.0, "count": 0}
 
+# ESP32-CAM MJPEG stream URL (e.g. http://192.168.1.100:81/stream)
+ESP32_CAM_URL = (ENV_VARS.get("ESP32_CAM_URL") or os.environ.get("ESP32_CAM_URL") or "").strip()
+
 print(f"[Robot] Unified Robot Backend starting up — mode={ROBOT_MODE}")
+if ESP32_CAM_URL:
+    print(f"[Robot] ESP32-CAM configured at {ESP32_CAM_URL}")
+else:
+    print("[Robot] ESP32-CAM not configured — using browser webcam")
 
 
 @app.get("/api/mode")
@@ -112,6 +119,8 @@ async def get_mode():
         "ultravox_max_duration": ULTRAVOX_MAX_DURATION,
         "ultravox_idle_hangup_s": ULTRAVOX_IDLE_HANGUP,
         "calls_minted": _mint_state["count"],
+        "esp32_cam_configured": bool(ESP32_CAM_URL),
+        "esp32_cam_url": ESP32_CAM_URL,
     }
 
 
@@ -203,7 +212,7 @@ async def create_ultravox_call(request: Request):
 #   /api/think  one-shot text reasoning, no tools, no conversation.
 # =====================================================================
 NVIDIA_URL = ENV_VARS.get("NVIDIA_URL") or "https://integrate.api.nvidia.com/v1/chat/completions"
-NVIDIA_MODEL = ENV_VARS.get("NVIDIA_MODEL") or "stepfun-ai/step-3.7-flash"
+NVIDIA_MODEL = ENV_VARS.get("NVIDIA_MODEL") or "meta/llama-3.1-8b-instruct"
 
 
 async def nvidia_post(payload: dict, timeout_s: float = 120.0):
@@ -237,9 +246,30 @@ async def chat(request: Request):
         if not isinstance(messages, list) or not messages:
             return JSONResponse(status_code=400, content={"error": "messages[] required"})
 
+        # Sanitize messages if any assistant turn has multiple tool_calls (needed for Llama 3.1 prompt template)
+        cleaned_messages = []
+        valid_tool_ids = set()
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                t_calls = msg.get("tool_calls", [])
+                if len(t_calls) > 1:
+                    t_calls = [t_calls[0]]
+                valid_tool_ids.update(c.get("id") for c in t_calls if isinstance(c, dict) and c.get("id"))
+                c_msg = dict(msg)
+                c_msg["tool_calls"] = t_calls
+                cleaned_messages.append(c_msg)
+            elif msg.get("role") == "tool":
+                tid = msg.get("tool_call_id")
+                if not valid_tool_ids or tid in valid_tool_ids:
+                    cleaned_messages.append(msg)
+            else:
+                cleaned_messages.append(msg)
+
         payload = {
             "model": data.get("model") or NVIDIA_MODEL,
-            "messages": messages,
+            "messages": cleaned_messages,
             "temperature": float(data.get("temperature", 0.6)),
             # A reasoning model bills its chain of thought against this budget,
             # so a tight cap gets spent thinking and returns empty content.
@@ -435,6 +465,92 @@ async def relay_endpoint(websocket: WebSocket):
         if not RELAY_CLIENTS:
             LATEST_STATE.pop("status", None)
             print("[Relay] No clients left — cleared cached status")
+
+# =====================================================================
+# ESP32-CAM proxy — avoids CORS issues since the ESP32-CAM firmware
+# doesn't send Access-Control-Allow-Origin headers.
+# =====================================================================
+
+@app.get("/api/camera/stream")
+async def camera_stream():
+    """Proxy the ESP32-CAM MJPEG stream to the browser.
+
+    The ESP32-CAM serves multipart/x-mixed-replace frames. We pipe them
+    through unchanged so the browser can use a plain <img> tag.
+    """
+    if not ESP32_CAM_URL:
+        return JSONResponse(status_code=404, content={"error": "ESP32_CAM_URL not configured"})
+
+    async def stream_generator():
+        timeout = aiohttp.ClientTimeout(total=None, sock_read=10)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(ESP32_CAM_URL) as resp:
+                    if resp.status != 200:
+                        print(f"[ESP32-CAM] stream error: {resp.status}")
+                        return
+                    async for chunk in resp.content.iter_any():
+                        yield chunk
+        except Exception as e:
+            print(f"[ESP32-CAM] stream connection lost: {e}")
+
+    return StreamingResponse(
+        stream_generator(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+    )
+
+
+@app.get("/api/camera/snapshot")
+async def camera_snapshot():
+    """Grab a single JPEG frame from the ESP32-CAM.
+
+    The standard CameraWebServer firmware serves a single frame at the
+    root URL (port 80). We derive it from the stream URL by stripping
+    :81/stream and using :80/capture instead.
+    """
+    if not ESP32_CAM_URL:
+        return JSONResponse(status_code=404, content={"error": "ESP32_CAM_URL not configured"})
+
+    # Derive snapshot URL: http://<ip>:81/stream -> http://<ip>/capture
+    snapshot_url = ESP32_CAM_URL
+    if ":81/stream" in snapshot_url:
+        snapshot_url = snapshot_url.replace(":81/stream", "/capture")
+    elif "/stream" in snapshot_url:
+        snapshot_url = snapshot_url.rsplit("/stream", 1)[0] + "/capture"
+
+    try:
+        timeout = aiohttp.ClientTimeout(total=5)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(snapshot_url) as resp:
+                if resp.status != 200:
+                    return JSONResponse(status_code=502, content={"error": f"ESP32-CAM returned {resp.status}"})
+                data = await resp.read()
+                return StreamingResponse(
+                    iter([data]),
+                    media_type="image/jpeg",
+                    headers={"Cache-Control": "no-cache"},
+                )
+    except Exception as e:
+        print(f"[ESP32-CAM] snapshot error: {e}")
+        return JSONResponse(status_code=502, content={"error": str(e)})
+
+
+@app.post("/api/camera/config")
+async def update_camera_config(request: Request):
+    global ESP32_CAM_URL
+    try:
+        data = await request.json()
+        ip_or_url = (data.get("url") or data.get("ip") or "").strip()
+        if ip_or_url:
+            if not ip_or_url.startswith("http://") and not ip_or_url.startswith("https://"):
+                ip_or_url = f"http://{ip_or_url}"
+            ESP32_CAM_URL = ip_or_url
+            print(f"[ESP32-CAM] Dynamically updated camera URL to {ESP32_CAM_URL}")
+        return {"status": "ok", "esp32_cam_url": ESP32_CAM_URL}
+    except Exception as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
+
 
 # =====================================================================
 # Static serving — three windows, one server:

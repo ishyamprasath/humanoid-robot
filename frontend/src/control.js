@@ -10,6 +10,8 @@
 import { relay } from './relay.js';
 import { MOTIONS, MOTION_BY_ID, MOTION_CATEGORIES } from './motions.js';
 import { EXPRESSIONS } from './face-renderer.js';
+import { SYSTEM_PROMPT } from './config.js';
+import { buildTools } from './tools.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -217,6 +219,64 @@ relay.on('brain', (payload) => {
 });
 
 // Show the server's policy before anything is powered on, so a missing key is
+// ---------------- ESP32-CAM IP Configuration ----------------
+const camIpInput = $('camIpInput');
+const camIpBtn = $('camIpBtn');
+
+function connectEsp32Cam(rawIp) {
+    if (!rawIp) return;
+    let url = rawIp.trim();
+    if (!url.startsWith('http://') && !url.startsWith('https://')) {
+        url = 'http://' + url;
+    }
+
+    localStorage.setItem('esp32_cam_url', url);
+    if (camIpInput) camIpInput.value = url.replace(/^https?:\/\//, '');
+
+    let espFrame = document.getElementById('controlEsp32Frame');
+    if (!espFrame) {
+        espFrame = document.createElement('iframe');
+        espFrame.id = 'controlEsp32Frame';
+        espFrame.style.cssText = 'width:100%;height:100%;border:0;position:absolute;top:0;left:0;border-radius:inherit;z-index:2;background:#000;';
+        if (els.camFrame) {
+            els.camFrame.appendChild(espFrame);
+            els.camFrame.classList.add('live');
+        }
+    }
+    if (els.remoteVideo) els.remoteVideo.style.display = 'none';
+    espFrame.src = url;
+
+    // Notify backend
+    fetch('/api/camera/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url })
+    }).catch(() => {});
+
+    // Notify relay for robot/face views
+    relay.publish('set_cam_ip', { url });
+
+    if (camIpBtn) {
+        camIpBtn.textContent = 'Connected ✓';
+        setTimeout(() => { if (camIpBtn) camIpBtn.textContent = 'Connect'; }, 2000);
+    }
+}
+
+if (camIpBtn && camIpInput) {
+    camIpBtn.addEventListener('click', () => {
+        const val = camIpInput.value.trim();
+        if (val) connectEsp32Cam(val);
+    });
+    camIpInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            const val = camIpInput.value.trim();
+            if (val) connectEsp32Cam(val);
+        }
+    });
+}
+
+// Show the server's policy before anything is powered on, so a missing key is
 // visible up front rather than as a failed call.
 (async () => {
     try {
@@ -226,20 +286,118 @@ relay.on('brain', (payload) => {
         const notes = [];
         if (!m.ultravox_configured) notes.push('no ultravox key');
         if (!m.nvidia_configured) notes.push('no nvidia key');
-        els.modeNote.textContent =
-            `brain policy ${m.mode}${notes.length ? ` · ${notes.join(' · ')}` : ''} · ${m.nvidia_model}`;
-        const match = [...els.brainBtns].find((b) => b.dataset.brain === m.mode);
-        if (match) {
-            els.brainBtns.forEach((b) => b.classList.remove('active'));
-            match.classList.add('active');
+
+        const savedUrl = localStorage.getItem('esp32_cam_url');
+        const activeUrl = savedUrl || m.esp32_cam_url || (m.esp32_cam_configured ? 'http://192.168.137.160' : '');
+        if (activeUrl) {
+            connectEsp32Cam(activeUrl);
         }
     } catch (e) { /* dashboard still works without it */ }
 })();
 
+// ---------------- WebSpeech TTS ----------------
+let voiceCache = [];
+function refreshVoices() {
+    try {
+        const v = window.speechSynthesis?.getVoices?.() || [];
+        if (v.length) voiceCache = v;
+    } catch (e) {}
+}
+refreshVoices();
+if (window.speechSynthesis) {
+    window.speechSynthesis.addEventListener?.('voiceschanged', refreshVoices);
+}
+
+function pickVoice() {
+    if (!voiceCache.length) refreshVoices();
+    const PREFERRED_VOICES = [
+        'Microsoft Aria Online (Natural)',
+        'Microsoft Jenny Online (Natural)',
+        'Microsoft Sonia Online (Natural)',
+        'Google US English',
+        'Samantha',
+    ];
+    return PREFERRED_VOICES.map((n) => voiceCache.find((v) => v.name.includes(n))).find(Boolean)
+        || voiceCache.find((v) => v.lang === 'en-US')
+        || voiceCache.find((v) => v.lang?.startsWith('en'))
+        || null;
+}
+
+function controlSpeak(text) {
+    if (isMuted) return Promise.resolve();
+    return new Promise((resolve) => {
+        const clean = String(text || '')
+            .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
+            .replace(/[*_`#]/g, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+        if (!clean) return resolve();
+
+        const synth = window.speechSynthesis;
+        synth.cancel();
+
+        const u = new SpeechSynthesisUtterance(clean);
+        u.voice = pickVoice();
+        u.rate = 1.05;
+        u.pitch = 1.0;
+
+        u.onend = () => resolve();
+        u.onerror = () => resolve();
+
+        setTimeout(() => synth.speak(u), 40);
+    });
+}
+
+function toJsonSchema(decl) {
+    if (!decl || typeof decl !== "object") return { type: "object" };
+    const out = { type: (decl.type || "object").toLowerCase() };
+    if (decl.description) out.description = decl.description;
+    if (decl.enum) out.enum = decl.enum;
+    if (decl.properties) {
+        out.properties = {};
+        for (const [k, v] of Object.entries(decl.properties)) {
+            out.properties[k] = toJsonSchema(v);
+        }
+    }
+    if (decl.required) out.required = decl.required;
+    return out;
+}
+
+function getNvidiaTools() {
+    return buildTools()[0].functionDeclarations.map((t) => ({
+        type: "function",
+        function: {
+            name: t.name,
+            description: t.description,
+            parameters: toJsonSchema(t.parameters || { type: "object", properties: {} }),
+        },
+    }));
+}
+
+let controlHistory = [{ role: "system", content: SYSTEM_PROMPT }];
+
+function setPowerState(on) {
+    isPowerOn = on;
+    els.statusPill.dataset.state = isPowerOn ? 'online' : 'offline';
+    els.statusText.textContent = isPowerOn ? 'Online' : 'Offline';
+    els.brainPill.dataset.state = isPowerOn ? 'online' : 'offline';
+    els.brainText.textContent = isPowerOn ? 'Web Speech + NVIDIA' : 'no brain';
+    els.powerBtn.textContent = isPowerOn ? 'Power off' : 'Power on';
+    els.powerBtn.classList.toggle('danger', isPowerOn);
+    els.powerBtn.classList.toggle('primary', !isPowerOn);
+
+    const logNode = logLine(isPowerOn ? 'System online — NVIDIA brain active' : 'System offline');
+    appendPinned(els.actionLog, logNode);
+    els.logCount.textContent = ++logN;
+
+    relay.publish('power', { on: isPowerOn });
+    relay.publish('status', { state: isPowerOn ? 'online' : 'offline' });
+    relay.publish('brain', { brain: isPowerOn ? 'nvidia' : 'none' });
+}
+
 // ---------------- Power / mute / text ----------------
 els.powerBtn.addEventListener('click', () => {
-    isPowerOn = !isPowerOn;
-    relay.publish('power', { on: isPowerOn });
+    setPowerState(!isPowerOn);
 });
 
 els.muteBtn.addEventListener('click', () => {
@@ -249,16 +407,28 @@ els.muteBtn.addEventListener('click', () => {
     relay.publish('mute', { muted: isMuted });
 });
 
+async function handleControlTextSubmit(text) {
+    if (!text || !text.trim()) return;
+    const utterance = text.trim();
+
+    if (!isPowerOn) {
+        setPowerState(true);
+    }
+
+    relay.publish('text', { text: utterance });
+}
+
 els.composer.addEventListener('submit', (e) => {
     e.preventDefault();
     const text = els.textInput.value.trim();
     if (!text) return;
-    relay.publish('text', { text });
     els.textInput.value = '';
+    handleControlTextSubmit(text);
 });
 
 els.clearConvoBtn.addEventListener('click', () => {
     els.transcript.innerHTML = '<div class="empty">Cleared.</div>';
+    controlHistory = [{ role: "system", content: SYSTEM_PROMPT }];
     userTurn = null;
     botTurn = null;
     lastRole = null;

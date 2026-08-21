@@ -62,10 +62,34 @@ relay.on('power', (payload) => {
 relay.on('mute', (payload) => {
     if (state.muted !== payload.muted) els.muteBtn.click();
 });
+async function handleUserText(text) {
+    if (!text || !text.trim()) return;
+    const utterance = text.trim();
+    if (!state.powerOn) {
+        await powerOn();
+    }
+    transcriptSet("user", utterance);
+    userLine = null;
+    autoExpressFromUser(utterance);
+    postLog("conversation", { role: "user", text: utterance });
+    
+    // Feed into NVIDIA brain history and trigger reasoning + tools + TTS speech
+    nvHistory.push({ role: "user", content: utterance });
+    if (nvRec) { try { nvRec.stop(); } catch (e) {} }
+    nvTurn(sessionGen);
+}
+
 relay.on('text', (payload) => {
     if (payload.text) {
-        els.textInput.value = payload.text;
-        sendText();
+        handleUserText(payload.text);
+    }
+});
+
+relay.on('set_cam_ip', (payload) => {
+    if (payload?.url) {
+        esp32CamDirectUrl = payload.url;
+        esp32CamMode = true;
+        startCameraEsp32();
     }
 });
 
@@ -226,6 +250,7 @@ let sessionGen = 0;        // guards stale callbacks after power-off
 let brainName = "none";    // "ultravox" | "nvidia" | "none"
 
 let camStream = null;
+let esp32CamMode = false;  // true when ESP32-CAM is configured on the server
 let retries = 0;
 let userLine = null, botLine = null;
 
@@ -680,11 +705,18 @@ function publishSpeaking(force = false) {
 }
 
 // ----------------------------------------------------------
-// Camera — native-fps preview feeding in-browser face recognition.
-// Nothing is uploaded: Ultravox is an audio pipeline, and identity comes from
-// the local face engine, so the video never leaves this machine.
+// Camera — supports two modes:
+//   1. Browser webcam via getUserMedia (default)
+//   2. ESP32-CAM MJPEG stream via /api/camera/stream proxy
+//
+// The mode is determined at boot by checking /api/mode for
+// esp32_cam_configured. Face recognition works with both:
+// webcam uses the <video> element directly, ESP32-CAM uses
+// periodic /api/camera/snapshot frames drawn to a hidden canvas.
 // ----------------------------------------------------------
-async function startCamera() {
+
+/** Start camera using browser webcam (getUserMedia). */
+async function startCameraWebcam() {
   try {
     camStream = await navigator.mediaDevices.getUserMedia({
       video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
@@ -699,24 +731,137 @@ async function startCamera() {
   }
 }
 
+let esp32CamDirectUrl = "";
+
+/** Start camera using ESP32-CAM MJPEG stream via direct URL or backend proxy. */
+async function startCameraEsp32() {
+  try {
+    // Create or reuse the <img> element for the MJPEG stream
+    let img = document.getElementById("esp32CamFeed");
+    if (!img) {
+      img = document.createElement("img");
+      img.id = "esp32CamFeed";
+      img.style.cssText = "width:100%;height:100%;object-fit:cover;position:absolute;top:0;left:0;z-index:2;";
+      // Insert before the idle placeholder
+      const container = els.cameraFeed.parentElement;
+      container.insertBefore(img, els.cameraIdle);
+    }
+    // Hide the <video> element, show the <img>
+    els.cameraFeed.style.display = "none";
+    img.style.display = "block";
+    img.src = esp32CamDirectUrl || `/api/camera/stream`;
+    img.onerror = () => {
+      if (!img.src.includes('/api/camera/stream')) {
+        img.src = `/api/camera/stream`;
+      }
+    };
+    els.cameraIdle.style.display = "none";
+
+    esp32CamMode = true;
+    return true;
+  } catch (e) {
+    els.cameraIdle.textContent = "ESP32-CAM unavailable";
+    logAction(`ESP32-CAM off — ${e.name || e}`);
+    return false;
+  }
+}
+
+async function startCamera() {
+  if (esp32CamMode) return startCameraEsp32();
+  return startCameraWebcam();
+}
+
 function stopCamera() {
+  // Stop browser webcam tracks
   try { camStream?.getTracks().forEach((t) => t.stop()); } catch {}
   camStream = null;
   els.cameraFeed.srcObject = null;
+
+  // Stop ESP32-CAM stream
+  const espImg = document.getElementById("esp32CamFeed");
+  if (espImg) {
+    espImg.src = "";
+    espImg.style.display = "none";
+  }
+  els.cameraFeed.style.display = "";
+
   els.cameraIdle.style.display = "";
   els.cameraIdle.textContent = "camera offline";
 }
 
+// A hidden canvas used to snapshot ESP32-CAM frames for face recognition.
+let _esp32SnapshotCanvas = null;
+let _esp32SnapshotInterval = null;
+
+/** Create a face-recognition-compatible element from ESP32-CAM snapshots. */
+function startEsp32FaceDetection() {
+  if (!_esp32SnapshotCanvas) {
+    _esp32SnapshotCanvas = document.createElement("canvas");
+    _esp32SnapshotCanvas.width = 640;
+    _esp32SnapshotCanvas.height = 480;
+  }
+
+  // Periodically fetch a snapshot and draw to canvas for face-api.js
+  const fetchFrame = async () => {
+    try {
+      const resp = await fetch(`/api/camera/snapshot?t=${Date.now()}`);
+      if (!resp.ok) return;
+      const blob = await resp.blob();
+      const bitmap = await createImageBitmap(blob);
+      const ctx = _esp32SnapshotCanvas.getContext("2d");
+      ctx.drawImage(bitmap, 0, 0, 640, 480);
+      bitmap.close();
+    } catch (e) {
+      // Snapshot failed — ESP32-CAM may be temporarily unreachable
+    }
+  };
+
+  // Fetch a frame every 500ms (2 fps for face recognition)
+  _esp32SnapshotInterval = setInterval(fetchFrame, 500);
+  fetchFrame(); // first frame immediately
+
+  return _esp32SnapshotCanvas;
+}
+
+function stopEsp32FaceDetection() {
+  if (_esp32SnapshotInterval) {
+    clearInterval(_esp32SnapshotInterval);
+    _esp32SnapshotInterval = null;
+  }
+}
+
 // Boot the camera + face detection at page load — no API key needed.
-// The Gemini session is started separately by powerOn() / connect().
+// Checks the server to see if ESP32-CAM is configured.
 async function bootCamera() {
+  // Check if ESP32-CAM is configured on the server
+  try {
+    const modeRes = await fetch("/api/mode");
+    if (modeRes.ok) {
+      const modeData = await modeRes.json();
+      if (modeData.esp32_cam_configured) {
+        esp32CamMode = true;
+        esp32CamDirectUrl = modeData.esp32_cam_url || "";
+        logAction("ESP32-CAM detected — using hardware camera");
+      }
+    }
+  } catch (e) {
+    // Server unreachable — fall back to webcam
+  }
+
   const ok = await startCamera();
-  setMedia(ok, ok ? "Camera ready" : "No camera");
+  setMedia(ok, ok ? (esp32CamMode ? "ESP32-CAM ready" : "Camera ready") : "No camera");
   if (!ok) return;
-  logAction("camera live — face detection starting…");
+  logAction(esp32CamMode ? "ESP32-CAM live — face detection starting…" : "camera live — face detection starting…");
+
   const faceOk = await faceEngine.init();
   if (faceOk) {
-    faceEngine.start(els.cameraFeed);
+    if (esp32CamMode) {
+      // Use snapshot canvas for face recognition with ESP32-CAM
+      const canvas = startEsp32FaceDetection();
+      faceEngine.start(canvas);
+    } else {
+      faceEngine.start(els.cameraFeed);
+    }
     logAction("face engine ready — watching for faces");
   }
 }
@@ -1826,26 +1971,25 @@ async function nvTurn(gen) {
 
       const calls = data.tool_calls || [];
 
-      if (calls.length) {
-        // Record the assistant's tool-call turn verbatim; the API rejects tool
-        // results that don't follow the call that requested them.
-        nvHistory.push({
-          role: "assistant",
-          content: data.text || "",
-          tool_calls: calls,
-        });
-
         for (const c of calls) {
           const name = c.function?.name;
           let args = {};
           try { args = JSON.parse(c.function?.arguments || "{}"); } catch (e) { args = {}; }
-          const result = await dispatchTool(name, args);
-          nvHistory.push({
-            role: "tool",
-            tool_call_id: c.id,
-            content: typeof result === "string" ? result : JSON.stringify(result ?? { status: "ok" }),
-          });
+          await dispatchTool(name, args);
         }
+
+        // For prompt templates that only support single tool-calls at once (like Llama 3.1 8B):
+        const primaryCall = calls[0];
+        nvHistory.push({
+          role: "assistant",
+          content: data.text || "",
+          tool_calls: [primaryCall],
+        });
+        nvHistory.push({
+          role: "tool",
+          tool_call_id: primaryCall.id,
+          content: JSON.stringify({ status: "ok" }),
+        });
 
         // If it also produced words, say them now rather than after the tools.
         if (data.text) {
