@@ -3,6 +3,7 @@ import json
 import asyncio
 import aiohttp
 import sys
+import base64
 from datetime import datetime
 from pathlib import Path
 from fastapi import FastAPI, Request, WebSocket
@@ -90,7 +91,7 @@ NVIDIA_URL = ENV_VARS.get("NVIDIA_URL") or "https://integrate.api.nvidia.com/v1/
 NVIDIA_MODEL = ENV_VARS.get("NVIDIA_MODEL") or "nvidia/nemotron-3.5-lightning-30b-a3b"
 
 
-async def nvidia_post(payload: dict, timeout_s: float = 120.0):
+async def nvidia_post(payload: dict, timeout_s: float = 60.0):
     """POST to NVIDIA and return (status, parsed_json_or_text)."""
     api_key = ENV_VARS.get("NVIDIA_API_KEY") or os.environ.get("NVIDIA_API_KEY", "")
     if not api_key:
@@ -98,13 +99,18 @@ async def nvidia_post(payload: dict, timeout_s: float = 120.0):
 
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     timeout = aiohttp.ClientTimeout(total=timeout_s)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.post(NVIDIA_URL, headers=headers, json=payload) as resp:
-            body = await resp.text()
-            if resp.status != 200:
-                print(f"[NVIDIA] error {resp.status}: {body[:400]}")
-                return resp.status, {"error": body}
-            return 200, json.loads(body)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(NVIDIA_URL, headers=headers, json=payload) as resp:
+                body = await resp.text()
+                if resp.status != 200:
+                    print(f"[NVIDIA] error {resp.status}: {body[:400]}")
+                    return resp.status, {"error": body}
+                return 200, json.loads(body)
+    except Exception as e:
+        msg = str(e) if str(e) else type(e).__name__
+        print(f"[NVIDIA] request exception ({type(e).__name__}): {msg}")
+        return 504, {"error": f"NVIDIA API request failed: {msg}"}
 
 
 @app.post("/api/chat")
@@ -121,12 +127,30 @@ async def chat(request: Request):
         if not isinstance(messages, list) or not messages:
             return JSONResponse(status_code=400, content={"error": "messages[] required"})
 
+        # If camera is connected, capture and attach the latest vision frame
+        payload_model = (data.get("model") or NVIDIA_MODEL).strip()
+        if camera.host:
+            try:
+                frame = await camera.snapshot(timeout_s=2.0)
+                if frame and messages:
+                    b64_frame = base64.b64encode(frame).decode("utf-8")
+                    last_msg = messages[-1]
+                    if isinstance(last_msg.get("content"), str):
+                        txt = last_msg["content"]
+                        if "nemotron" in payload_model.lower() and "vl" in payload_model.lower():
+                            if "<extra_id_0>" not in txt:
+                                txt = f"<extra_id_0>\n{txt}"
+                        last_msg["content"] = [
+                            {"type": "text", "text": txt},
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_frame}"}}
+                        ]
+            except Exception as e:
+                print(f"[Camera] Vision frame attach skipped: {e}")
+
         payload = {
             "model": data.get("model") or NVIDIA_MODEL,
             "messages": messages,
             "temperature": float(data.get("temperature", 0.6)),
-            # A reasoning model bills its chain of thought against this budget,
-            # so a tight cap gets spent thinking and returns empty content.
             "max_tokens": int(data.get("max_tokens", 3072)),
         }
         tools = data.get("tools")
@@ -134,9 +158,14 @@ async def chat(request: Request):
             payload["tools"] = tools
             payload["tool_choice"] = data.get("tool_choice", "auto")
 
-        status, result = await nvidia_post(payload)
+        status, result = await nvidia_post(payload, timeout_s=12.0)
         if status != 200:
-            return JSONResponse(status_code=status, content=result)
+            fallback_model = "meta/llama-3.2-11b-vision-instruct" if payload["model"] != "meta/llama-3.2-11b-vision-instruct" else "nvidia/nemotron-3.5-lightning-30b-a3b"
+            print(f"[NVIDIA] model {payload['model']} failed ({status}), falling back to {fallback_model}")
+            payload["model"] = fallback_model
+            status, result = await nvidia_post(payload, timeout_s=25.0)
+            if status != 200:
+                return JSONResponse(status_code=status, content=result)
 
         choice = (result.get("choices") or [{}])[0]
         message = choice.get("message") or {}

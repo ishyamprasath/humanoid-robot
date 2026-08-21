@@ -205,10 +205,13 @@ const BRAIN_LABEL = {
     nvidia: 'Web Speech + NVIDIA',
     none: 'no brain',
 };
+let remoteBrainActive = false;
+
 relay.on('brain', (payload) => {
     const b = payload?.brain || 'none';
     els.brainText.textContent = BRAIN_LABEL[b] || b;
     els.brainPill.dataset.state = b === 'none' ? 'offline' : 'online';
+    if (b !== 'none') remoteBrainActive = true;
 });
 
 (async () => {
@@ -224,8 +227,20 @@ relay.on('brain', (payload) => {
 })();
 
 // ---------------- Power / mute / text ----------------
+function updatePowerUI(on) {
+    isPowerOn = on;
+    els.powerBtn.textContent = isPowerOn ? 'Power off' : 'Power on';
+    els.powerBtn.classList.toggle('danger', isPowerOn);
+    els.powerBtn.classList.toggle('primary', !isPowerOn);
+    els.statusPill.dataset.state = isPowerOn ? 'online' : 'offline';
+    els.statusText.textContent = isPowerOn ? 'Online' : 'Offline';
+    els.brainPill.dataset.state = isPowerOn ? 'online' : 'offline';
+    els.brainText.textContent = isPowerOn ? 'Web Speech + NVIDIA' : 'no brain';
+}
+
 els.powerBtn.addEventListener('click', () => {
     isPowerOn = !isPowerOn;
+    updatePowerUI(isPowerOn);
     relay.publish('power', { on: isPowerOn });
 });
 
@@ -236,16 +251,95 @@ els.muteBtn.addEventListener('click', () => {
     relay.publish('mute', { muted: isMuted });
 });
 
+let controlHistory = [];
+
+async function handleControlChat(text) {
+    if (!isPowerOn) updatePowerUI(true);
+
+    const userBubble = makeTurn('user');
+    userBubble.textContent = text;
+    userTurn = userBubble;
+    lastRole = 'user';
+    lastText = text;
+
+    const botBubble = makeTurn('bot');
+    botBubble.textContent = 'Thinking…';
+    botTurn = botBubble;
+    lastRole = 'bot';
+    lastText = 'Thinking…';
+
+    controlHistory.push({ role: 'user', content: text });
+    if (controlHistory.length > 20) controlHistory = controlHistory.slice(-20);
+
+    try {
+        const res = await fetch('/api/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                messages: [
+                    {
+                        role: 'system',
+                        content: 'You are a friendly, intelligent humanoid robot assistant. Reply directly, concisely, and naturally.'
+                    },
+                    ...controlHistory
+                ]
+            })
+        });
+
+        if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            botBubble.textContent = `(Error: ${err.error || res.statusText})`;
+            return;
+        }
+
+        const data = await res.json();
+        const reply = data.text || '(No text response)';
+        botBubble.textContent = reply;
+        lastText = reply;
+        controlHistory.push({ role: 'assistant', content: reply });
+
+        if ('speechSynthesis' in window) {
+            try {
+                window.speechSynthesis.cancel();
+                const utter = new SpeechSynthesisUtterance(reply);
+                utter.lang = 'en-US';
+                window.speechSynthesis.speak(utter);
+            } catch (e) {}
+        }
+
+        if (data.tool_calls) {
+            for (const call of data.tool_calls) {
+                const name = call.function?.name;
+                let args = {};
+                try { args = JSON.parse(call.function?.arguments || '{}'); } catch (e) {}
+                if (name === 'perform_motion' && args.motion) {
+                    relay.publish('motion', { motion: args.motion });
+                } else if (name === 'set_expression' && args.expression) {
+                    relay.publish('expression', { expression: args.expression });
+                }
+            }
+        }
+    } catch (e) {
+        botBubble.textContent = `(Connection error: ${e.message})`;
+    }
+}
+
 els.composer.addEventListener('submit', (e) => {
     e.preventDefault();
     const text = els.textInput.value.trim();
     if (!text) return;
-    relay.publish('text', { text });
     els.textInput.value = '';
+    
+    if (remoteBrainActive) {
+        relay.publish('text', { text });
+    } else {
+        handleControlChat(text);
+    }
 });
 
 els.clearConvoBtn.addEventListener('click', () => {
     els.transcript.innerHTML = '<div class="empty">Cleared.</div>';
+    controlHistory = [];
     userTurn = null;
     botTurn = null;
     lastRole = null;
@@ -254,16 +348,12 @@ els.clearConvoBtn.addEventListener('click', () => {
 
 // ---------------- Status ----------------
 relay.on('status', (payload) => {
-    els.statusPill.dataset.state = payload.state;
-    els.statusText.textContent =
-        payload.state === 'online' ? 'Online' :
-        payload.state === 'connecting' ? 'Connecting…' :
-        payload.state === 'error' ? (payload.detail || 'Error') : 'Offline';
-
-    isPowerOn = payload.state === 'online' || payload.state === 'connecting';
-    els.powerBtn.textContent = isPowerOn ? 'Power off' : 'Power on';
-    els.powerBtn.classList.toggle('danger', isPowerOn);
-    els.powerBtn.classList.toggle('primary', !isPowerOn);
+    const online = payload.state === 'online' || payload.state === 'connecting';
+    updatePowerUI(online);
+    if (payload.state === 'error') {
+        els.statusPill.dataset.state = 'error';
+        els.statusText.textContent = payload.detail || 'Error';
+    }
 });
 
 // ---------------- Conversation ----------------
