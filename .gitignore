@@ -47,3 +47,7 @@ ros2_ws/build/
 ros2_ws/install/
 ros2_ws/log/
 **/*.egg-info/
+
+# Keep every local env variant out, not just the exact name ".env".
+.env.*
+!.env.example

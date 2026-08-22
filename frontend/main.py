@@ -3,12 +3,21 @@ import json
 import asyncio
 import aiohttp
 import sys
+import base64
 from datetime import datetime
 from pathlib import Path
 from fastapi import FastAPI, Request, WebSocket
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
+
+# start.bat runs this from inside frontend/ (module `main`), while uvicorn is
+# usually pointed at `frontend.main` from the repo root. Only one of these two
+# import forms resolves in each case.
+try:
+    from .esp32_cam import BOUNDARY as CAM_BOUNDARY, Esp32Cam
+except ImportError:
+    from esp32_cam import BOUNDARY as CAM_BOUNDARY, Esp32Cam
 
 app = FastAPI()
 app.add_middleware(
@@ -53,160 +62,21 @@ load_env(os.path.join(parent_dir, ".env"))
 load_env(os.path.join(ROOT_DIR, ".env"))
 
 # =====================================================================
-# Voice brains.
-#
-#   ultravox — realtime speech-to-speech over WebRTC. Best experience:
-#              natural barge-in, sub-second turns. Needs a live subscription.
-#   nvidia   — browser SpeechRecognition -> NVIDIA chat completions (with real
-#              tool calling) -> browser speechSynthesis. Slower and turn-based,
-#              but it runs on the NVIDIA key alone.
-#   auto     — try Ultravox, fall back to nvidia if the call can't be created.
-#              This is the default because Ultravox quota runs out mid-demo.
-#
-# Gemini Live and the old local-LLM mode are gone. Two brains is the limit: the
-# earlier three-brain setup meant a failure in one silently became a different
-# one, which is exactly why the fallback here is explicit and announced on
-# screen rather than silent.
+# Voice brain — NVIDIA (browser SpeechRecognition + NVIDIA chat + browser speechSynthesis).
 # =====================================================================
-VALID_MODES = ("ultravox", "nvidia", "auto")
-# Defaults to nvidia: the Ultravox subscription keeps hitting "Set up your
-# subscription to make more calls", and a brain that always works beats a
-# better brain that intermittently doesn't.
-ROBOT_MODE = (ENV_VARS.get("ROBOT_MODE") or os.environ.get("ROBOT_MODE") or "nvidia").lower()
-if ROBOT_MODE not in VALID_MODES:
-    print(f"[Robot] WARNING: ROBOT_MODE={ROBOT_MODE!r} is not one of {VALID_MODES}; using 'auto'.")
-    ROBOT_MODE = "auto"
-
-ULTRAVOX_MODEL = ENV_VARS.get("ULTRAVOX_MODEL") or "fixie-ai/ultravox"
-ULTRAVOX_VOICE = ENV_VARS.get("ULTRAVOX_VOICE") or "Mark"
-
-# =====================================================================
-# Quota guards.
-#
-# An Ultravox call bills for as long as it stays open, and the two ways to
-# waste a plan are (a) a forgotten tab holding a live call and (b) something
-# minting calls in a loop. Both are handled here rather than trusted to the
-# client, because the client is the thing that might be looping.
-# =====================================================================
-ULTRAVOX_MAX_DURATION = ENV_VARS.get("ULTRAVOX_MAX_DURATION") or "600s"
-ULTRAVOX_IDLE_HANGUP = int(ENV_VARS.get("ULTRAVOX_IDLE_HANGUP") or 45)
-
-# Minimum seconds between two call creations. A reconnect storm or a double
-# Power On click would otherwise mint a call per attempt.
-MINT_MIN_INTERVAL = 6.0
-_mint_state = {"last": 0.0, "count": 0}
-
-# ESP32-CAM MJPEG stream URL
-ESP32_CAM_HOST = (ENV_VARS.get("ESP32_CAM_HOST") or os.environ.get("ESP32_CAM_HOST") or "").strip()
-ESP32_CAM_STREAM_URL = (ENV_VARS.get("ESP32_CAM_STREAM_URL") or os.environ.get("ESP32_CAM_STREAM_URL") or "").strip()
-ESP32_CAM_URL = (
-    ENV_VARS.get("ESP32_CAM_URL")
-    or ESP32_CAM_STREAM_URL
-    or (f"http://{ESP32_CAM_HOST}/stream" if ESP32_CAM_HOST and not ESP32_CAM_HOST.startswith("http") else f"{ESP32_CAM_HOST}/stream" if ESP32_CAM_HOST else "")
-).strip()
+ROBOT_MODE = "nvidia"
 
 print(f"[Robot] Unified Robot Backend starting up — mode={ROBOT_MODE}")
-if ESP32_CAM_URL:
-    print(f"[Robot] ESP32-CAM configured at {ESP32_CAM_URL}")
-else:
-    print("[Robot] ESP32-CAM not configured — using browser webcam")
 
 
 @app.get("/api/mode")
 async def get_mode():
-    """Which brains the client may use. Lets the face device skip Ultravox
-    entirely when it isn't configured, instead of failing a call to find out."""
+    """Which brain the client uses (NVIDIA)."""
     return {
         "mode": ROBOT_MODE,
-        "ultravox_configured": bool(ENV_VARS.get("ULTRAVOX_API_KEY") or ENV_VARS.get("VITE_ULTRAVOX_API_KEY")),
         "nvidia_configured": bool(ENV_VARS.get("NVIDIA_API_KEY") or os.environ.get("NVIDIA_API_KEY")),
-        "ultravox_model": ULTRAVOX_MODEL,
-        "nvidia_model": ENV_VARS.get("NVIDIA_MODEL") or "stepfun-ai/step-3.7-flash",
-        "ultravox_max_duration": ULTRAVOX_MAX_DURATION,
-        "ultravox_idle_hangup_s": ULTRAVOX_IDLE_HANGUP,
-        "calls_minted": _mint_state["count"],
-        "esp32_cam_configured": bool(ESP32_CAM_URL),
-        "esp32_cam_url": ESP32_CAM_URL,
+        "nvidia_model": ENV_VARS.get("NVIDIA_MODEL") or "nvidia/nemotron-3.5-lightning-30b-a3b",
     }
-
-
-@app.post("/api/ultravox")
-async def create_ultravox_call(request: Request):
-    """Mint an Ultravox call server-side.
-
-    The API key deliberately never reaches the browser — the client only ever
-    receives the single-use joinUrl this returns.
-    """
-    try:
-        data = await request.json()
-        system_prompt = data.get("systemPrompt", "")
-        model = data.get("model") or ULTRAVOX_MODEL
-        voice = data.get("voice") or ULTRAVOX_VOICE
-
-        api_key = ENV_VARS.get("ULTRAVOX_API_KEY") or ENV_VARS.get("VITE_ULTRAVOX_API_KEY", "")
-        if not api_key:
-            return JSONResponse(status_code=400, content={
-                "error": "ULTRAVOX_API_KEY not found — add it to .env and restart the server"
-            })
-
-        # Rate limit. Nothing legitimate needs two calls within a few seconds,
-        # and a client retry loop could otherwise chew through the plan in
-        # under a minute.
-        now = asyncio.get_event_loop().time()
-        since = now - _mint_state["last"]
-        if since < MINT_MIN_INTERVAL:
-            wait = round(MINT_MIN_INTERVAL - since, 1)
-            print(f"[Ultravox] mint refused — only {round(since, 1)}s since the last call")
-            return JSONResponse(status_code=429, content={
-                "error": f"call was created {round(since, 1)}s ago; wait {wait}s "
-                         f"(quota guard, not an Ultravox error)"
-            })
-
-        url = "https://api.ultravox.ai/api/calls"
-        headers = {"X-API-Key": api_key, "Content-Type": "application/json"}
-        payload = {
-            "systemPrompt": system_prompt,
-            "model": model,
-            # Hard ceiling: a tab left open overnight cannot bill overnight.
-            "maxDuration": ULTRAVOX_MAX_DURATION,
-            # Ultravox hangs up on its own after silence. This is the single
-            # most effective quota guard, because it does not depend on the
-            # browser still being alive to notice.
-            "inactivityMessages": [
-                {"duration": f"{ULTRAVOX_IDLE_HANGUP}s",
-                 "message": "Still there?"},
-                {"duration": "15s",
-                 "message": "I'll go quiet for now — say hey when you need me.",
-                 "endBehavior": "END_BEHAVIOR_HANG_UP_SOFT"},
-            ],
-            # Nothing here needs a recording, and not storing one is both
-            # cheaper and less to explain.
-            "recordingEnabled": False,
-        }
-
-        selected_tools = data.get("selectedTools")
-        if selected_tools:
-            payload["selectedTools"] = selected_tools
-        if voice:
-            payload["voice"] = voice
-
-        async with aiohttp.ClientSession() as session:
-            async with session.post(url, headers=headers, json=payload) as resp:
-                body = await resp.text()
-                if resp.status not in (200, 201):
-                    print(f"[Ultravox] call creation failed ({resp.status}): {body[:400]}")
-                    return JSONResponse(status_code=resp.status,
-                                        content={"error": f"Ultravox API error: {body}"})
-                result = json.loads(body)
-                _mint_state["last"] = now
-                _mint_state["count"] += 1
-                print(f"[Ultravox] call #{_mint_state['count']} created · id={result.get('callId')} "
-                      f"model={model} voice={voice} tools={len(selected_tools or [])} "
-                      f"maxDuration={ULTRAVOX_MAX_DURATION} idleHangup={ULTRAVOX_IDLE_HANGUP}s")
-                return result
-    except Exception as e:
-        print(f"[Ultravox] call creation raised: {e}")
-        return JSONResponse(status_code=500, content={"error": str(e)})
 
 
 # =====================================================================
@@ -218,10 +88,10 @@ async def create_ultravox_call(request: Request):
 #   /api/think  one-shot text reasoning, no tools, no conversation.
 # =====================================================================
 NVIDIA_URL = ENV_VARS.get("NVIDIA_URL") or "https://integrate.api.nvidia.com/v1/chat/completions"
-NVIDIA_MODEL = ENV_VARS.get("NVIDIA_MODEL") or "meta/llama-3.1-8b-instruct"
+NVIDIA_MODEL = ENV_VARS.get("NVIDIA_MODEL") or "nvidia/nemotron-3.5-lightning-30b-a3b"
 
 
-async def nvidia_post(payload: dict, timeout_s: float = 120.0):
+async def nvidia_post(payload: dict, timeout_s: float = 60.0):
     """POST to NVIDIA and return (status, parsed_json_or_text)."""
     api_key = ENV_VARS.get("NVIDIA_API_KEY") or os.environ.get("NVIDIA_API_KEY", "")
     if not api_key:
@@ -229,13 +99,18 @@ async def nvidia_post(payload: dict, timeout_s: float = 120.0):
 
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     timeout = aiohttp.ClientTimeout(total=timeout_s)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.post(NVIDIA_URL, headers=headers, json=payload) as resp:
-            body = await resp.text()
-            if resp.status != 200:
-                print(f"[NVIDIA] error {resp.status}: {body[:400]}")
-                return resp.status, {"error": body}
-            return 200, json.loads(body)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(NVIDIA_URL, headers=headers, json=payload) as resp:
+                body = await resp.text()
+                if resp.status != 200:
+                    print(f"[NVIDIA] error {resp.status}: {body[:400]}")
+                    return resp.status, {"error": body}
+                return 200, json.loads(body)
+    except Exception as e:
+        msg = str(e) if str(e) else type(e).__name__
+        print(f"[NVIDIA] request exception ({type(e).__name__}): {msg}")
+        return 504, {"error": f"NVIDIA API request failed: {msg}"}
 
 
 @app.post("/api/chat")
@@ -252,33 +127,30 @@ async def chat(request: Request):
         if not isinstance(messages, list) or not messages:
             return JSONResponse(status_code=400, content={"error": "messages[] required"})
 
-        # Sanitize messages if any assistant turn has multiple tool_calls (needed for Llama 3.1 prompt template)
-        cleaned_messages = []
-        valid_tool_ids = set()
-        for msg in messages:
-            if not isinstance(msg, dict):
-                continue
-            if msg.get("role") == "assistant" and msg.get("tool_calls"):
-                t_calls = msg.get("tool_calls", [])
-                if len(t_calls) > 1:
-                    t_calls = [t_calls[0]]
-                valid_tool_ids.update(c.get("id") for c in t_calls if isinstance(c, dict) and c.get("id"))
-                c_msg = dict(msg)
-                c_msg["tool_calls"] = t_calls
-                cleaned_messages.append(c_msg)
-            elif msg.get("role") == "tool":
-                tid = msg.get("tool_call_id")
-                if not valid_tool_ids or tid in valid_tool_ids:
-                    cleaned_messages.append(msg)
-            else:
-                cleaned_messages.append(msg)
+        # If camera is connected, capture and attach the latest vision frame
+        payload_model = (data.get("model") or NVIDIA_MODEL).strip()
+        if camera.host:
+            try:
+                frame = await camera.snapshot(timeout_s=2.0)
+                if frame and messages:
+                    b64_frame = base64.b64encode(frame).decode("utf-8")
+                    last_msg = messages[-1]
+                    if isinstance(last_msg.get("content"), str):
+                        txt = last_msg["content"]
+                        if "nemotron" in payload_model.lower() and "vl" in payload_model.lower():
+                            if "<extra_id_0>" not in txt:
+                                txt = f"<extra_id_0>\n{txt}"
+                        last_msg["content"] = [
+                            {"type": "text", "text": txt},
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_frame}"}}
+                        ]
+            except Exception as e:
+                print(f"[Camera] Vision frame attach skipped: {e}")
 
         payload = {
             "model": data.get("model") or NVIDIA_MODEL,
-            "messages": cleaned_messages,
+            "messages": messages,
             "temperature": float(data.get("temperature", 0.6)),
-            # A reasoning model bills its chain of thought against this budget,
-            # so a tight cap gets spent thinking and returns empty content.
             "max_tokens": int(data.get("max_tokens", 3072)),
         }
         tools = data.get("tools")
@@ -286,9 +158,14 @@ async def chat(request: Request):
             payload["tools"] = tools
             payload["tool_choice"] = data.get("tool_choice", "auto")
 
-        status, result = await nvidia_post(payload)
+        status, result = await nvidia_post(payload, timeout_s=12.0)
         if status != 200:
-            return JSONResponse(status_code=status, content=result)
+            fallback_model = "meta/llama-3.2-11b-vision-instruct" if payload["model"] != "meta/llama-3.2-11b-vision-instruct" else "nvidia/nemotron-3.5-lightning-30b-a3b"
+            print(f"[NVIDIA] model {payload['model']} failed ({status}), falling back to {fallback_model}")
+            payload["model"] = fallback_model
+            status, result = await nvidia_post(payload, timeout_s=25.0)
+            if status != 200:
+                return JSONResponse(status_code=status, content=result)
 
         choice = (result.get("choices") or [{}])[0]
         message = choice.get("message") or {}
@@ -427,6 +304,87 @@ async def log_action(request: Request):
     except Exception as e:
         return JSONResponse(status_code=400, content={"error": str(e)})
 
+# =====================================================================
+# ESP32-CAM — the robot's eyes.
+#
+# The camera is on the robot, not the laptop, so the display page and the
+# `esp32_cam` ROS 2 node both want the same feed. The ESP32's web server can
+# only hold one streaming client at a time, so the backend takes that single
+# slot and fans frames out locally (see esp32_cam.py).
+#
+# Going through here also keeps the feed same-origin for the browser: the
+# display draws the video into a canvas for face recognition, and a
+# cross-origin frame would taint that canvas and break getImageData.
+# =====================================================================
+ESP32_CAM_HOST = (
+    ENV_VARS.get("ESP32_CAM_HOST")
+    or os.environ.get("ESP32_CAM_HOST")
+    or ""
+).strip()
+ESP32_CAM_STREAM_URL = (ENV_VARS.get("ESP32_CAM_STREAM_URL") or "").strip()
+ESP32_CAM_SNAPSHOT_URL = (ENV_VARS.get("ESP32_CAM_SNAPSHOT_URL") or "").strip()
+
+camera = Esp32Cam(ESP32_CAM_HOST, ESP32_CAM_STREAM_URL, ESP32_CAM_SNAPSHOT_URL)
+if ESP32_CAM_HOST:
+    print(f"[Camera] ESP32-CAM configured at {camera.host} — proxying on /api/camera/stream")
+else:
+    print("[Camera] ESP32_CAM_HOST not set — the display falls back to the laptop webcam")
+
+
+@app.get("/api/camera/config")
+async def camera_config():
+    """What the client should open, and whether it's worth opening.
+
+    The display asks this before deciding between the ESP32 feed and the local
+    webcam, so `configured` has to answer without touching the camera — a probe
+    here would add seconds to page load.
+    """
+    return {"configured": bool(camera.host), **camera.status()}
+
+
+@app.get("/api/camera/status")
+async def camera_status():
+    """Liveness, actually probed. Unlike /config this may take a moment: it
+    opens the stream if nothing is watching, which is the only way to tell a
+    camera that is off from one that simply has no viewers."""
+    if not camera.host:
+        return {"configured": False, "live": False, "reason": "ESP32_CAM_HOST not set"}
+    frame = await camera.snapshot(timeout_s=8.0)
+    return {"configured": True, "live": bool(frame), "bytes": len(frame) if frame else 0, **camera.status()}
+
+
+@app.get("/api/camera/stream")
+async def camera_stream():
+    """MJPEG re-broadcast of the shared upstream feed. Any number of clients."""
+    if not camera.host:
+        return JSONResponse(status_code=503, content={"error": "ESP32_CAM_HOST not configured"})
+    return StreamingResponse(
+        camera.mjpeg(),
+        media_type=f"multipart/x-mixed-replace; boundary={CAM_BOUNDARY}",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+            "Connection": "close",
+        },
+    )
+
+
+@app.get("/api/camera/snapshot")
+async def camera_snapshot():
+    """One JPEG — for ROS 2 nodes that poll, and for still captures."""
+    if not camera.host:
+        return JSONResponse(status_code=503, content={"error": "ESP32_CAM_HOST not configured"})
+    frame = await camera.snapshot()
+    if not frame:
+        return JSONResponse(status_code=504, content={"error": "no frame from camera", "detail": camera.last_error})
+    return Response(content=frame, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.on_event("shutdown")
+async def _close_camera():
+    await camera.stop()
+
+
 @app.websocket("/relay")
 async def relay_endpoint(websocket: WebSocket):
     await websocket.accept()
@@ -471,102 +429,6 @@ async def relay_endpoint(websocket: WebSocket):
         if not RELAY_CLIENTS:
             LATEST_STATE.pop("status", None)
             print("[Relay] No clients left — cleared cached status")
-
-# =====================================================================
-# ESP32-CAM proxy — avoids CORS issues since the ESP32-CAM firmware
-# doesn't send Access-Control-Allow-Origin headers.
-# =====================================================================
-
-@app.get("/api/camera/stream")
-async def camera_stream():
-    """Proxy the ESP32-CAM MJPEG stream to the browser.
-
-    The ESP32-CAM serves multipart/x-mixed-replace frames. We pipe them
-    through unchanged so the browser can use a plain <img> tag.
-    """
-    if not ESP32_CAM_URL:
-        return JSONResponse(status_code=404, content={"error": "ESP32_CAM_URL not configured"})
-
-    async def stream_generator():
-        timeout = aiohttp.ClientTimeout(total=None, sock_read=10)
-        try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(ESP32_CAM_URL) as resp:
-                    if resp.status != 200:
-                        print(f"[ESP32-CAM] stream error: {resp.status}")
-                        return
-                    async for chunk in resp.content.iter_any():
-                        yield chunk
-        except Exception as e:
-            print(f"[ESP32-CAM] stream connection lost: {e}")
-
-    return StreamingResponse(
-        stream_generator(),
-        media_type="multipart/x-mixed-replace; boundary=frame",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
-    )
-
-
-@app.get("/api/camera/snapshot")
-async def camera_snapshot():
-    """Grab a single JPEG frame from the ESP32-CAM.
-
-    The standard CameraWebServer firmware serves a single frame at the
-    root URL (port 80). We derive it from the stream URL by stripping
-    :81/stream and using :80/capture instead.
-    """
-    if not ESP32_CAM_URL:
-        return JSONResponse(status_code=404, content={"error": "ESP32_CAM_URL not configured"})
-
-    # Derive snapshot URL: http://<ip>:81/stream -> http://<ip>/capture
-    snapshot_url = ESP32_CAM_URL
-    if ":81/stream" in snapshot_url:
-        snapshot_url = snapshot_url.replace(":81/stream", "/capture")
-    elif "/stream" in snapshot_url:
-        snapshot_url = snapshot_url.rsplit("/stream", 1)[0] + "/capture"
-
-    try:
-        timeout = aiohttp.ClientTimeout(total=5)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(snapshot_url) as resp:
-                if resp.status != 200:
-                    return JSONResponse(status_code=502, content={"error": f"ESP32-CAM returned {resp.status}"})
-                data = await resp.read()
-                return StreamingResponse(
-                    iter([data]),
-                    media_type="image/jpeg",
-                    headers={"Cache-Control": "no-cache"},
-                )
-    except Exception as e:
-        print(f"[ESP32-CAM] snapshot error: {e}")
-        return JSONResponse(status_code=502, content={"error": str(e)})
-
-
-@app.get("/api/camera/config")
-async def get_camera_config():
-    return {
-        "configured": bool(ESP32_CAM_URL or ESP32_CAM_HOST),
-        "host": ESP32_CAM_HOST or ESP32_CAM_URL,
-        "esp32_cam_url": ESP32_CAM_URL,
-        "streamUrl": ESP32_CAM_URL,
-    }
-
-
-@app.post("/api/camera/config")
-async def update_camera_config(request: Request):
-    global ESP32_CAM_URL
-    try:
-        data = await request.json()
-        ip_or_url = (data.get("url") or data.get("ip") or "").strip()
-        if ip_or_url:
-            if not ip_or_url.startswith("http://") and not ip_or_url.startswith("https://"):
-                ip_or_url = f"http://{ip_or_url}"
-            ESP32_CAM_URL = ip_or_url
-            print(f"[ESP32-CAM] Dynamically updated camera URL to {ESP32_CAM_URL}")
-        return {"status": "ok", "esp32_cam_url": ESP32_CAM_URL}
-    except Exception as e:
-        return JSONResponse(status_code=400, content={"error": str(e)})
-
 
 # =====================================================================
 # Static serving — three windows, one server:
@@ -648,5 +510,21 @@ if __name__ == "__main__":
     import uvicorn
     # Use environment port or default to 8080
     port = int(ENV_VARS.get("PORT") or os.environ.get("PORT") or 8080)
-    print(f"[Server] Starting server on http://localhost:{port}")
-    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=True)
+
+    # reload=True is deliberately NOT the default. uvicorn's reloader spawns the
+    # worker through multiprocessing, and on Windows multiprocessing launches it
+    # with sys._base_executable — the system interpreter, not this virtualenv's.
+    # The child then binds :8080 without being able to import aiohttp or fastapi,
+    # so the port looks taken while nothing ever answers a request. start.bat is
+    # a launcher, not a dev loop, so it wants the plain single-process server.
+    #
+    # Set RELOAD=1 (env or .env) if you do want auto-reload while editing; run it
+    # from an activated venv so the interpreter it re-spawns is the right one.
+    reload = str(ENV_VARS.get("RELOAD") or os.environ.get("RELOAD") or "").strip().lower() \
+        in ("1", "true", "yes", "on")
+
+    print(f"[Server] Starting server on http://localhost:{port}"
+          f"{' (auto-reload)' if reload else ''}")
+    # An import string is required for reload; the app object is fine otherwise
+    # and avoids depending on this file being importable as top-level `main`.
+    uvicorn.run("main:app" if reload else app, host="0.0.0.0", port=port, reload=reload)

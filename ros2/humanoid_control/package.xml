@@ -4,9 +4,9 @@
   <name>humanoid_control</name>
   <version>0.1.0</version>
   <description>
-    Per-limb joint controllers for the humanoid robot: two arms and two legs.
-    Standalone reference nodes — the browser-based voice stack and 3D simulation
-    do not depend on this package.
+    Humanoid robot hardware stack: per-limb joint controllers (two arms, two
+    legs), the voice bridge that drives them from the browser's speech stack,
+    and the ESP32-CAM driver that puts the robot's eyes on a ROS 2 topic.
   </description>
   <maintainer email="thirdclaudeacc@gmail.com">Shyam Prasath S</maintainer>
   <license>MIT</license>
@@ -16,6 +16,11 @@
   <depend>sensor_msgs</depend>
   <depend>trajectory_msgs</depend>
   <depend>builtin_interfaces</depend>
+  <depend>launch</depend>
+  <depend>launch_ros</depend>
+  <!-- voice_bridge speaks to the backend's relay socket. Not packaged on every
+       distro; `pip install websockets` if rosdep can't find it. -->
+  <exec_depend>python3-websockets</exec_depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>

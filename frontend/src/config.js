@@ -1,8 +1,9 @@
-// ============================================================
-// Robot cognitive core — configuration + persona.
+// NVIDIA is the sole brain: browser SpeechRecognition for ears, NVIDIA chat
+// completions with real tool calling for thought, browser speechSynthesis for
+// voice.
 //
-// Ultravox is the only brain. Secrets come from .env (VITE_* vars are the
-// only ones the browser bundle can see; anything else stays server-side).
+// Secrets come from .env (VITE_* vars are the only ones the browser bundle can
+// see; anything else stays server-side).
 // ============================================================
 
 // The motion catalogue is NOT listed in the prompt: the perform_motion tool
@@ -10,12 +11,7 @@
 // per-turn context to ~4.7k tokens. On a small model that was enough to lose
 // the thread of a one-word greeting and start inventing topics.
 
-// ---------------- Ultravox ----------------
-// There is deliberately no API key here. The browser asks our own backend for
-// a call and gets back a single-use joinUrl; referencing VITE_ULTRAVOX_API_KEY
-// would bake the real key into the shipped bundle for anyone to read.
-export const ULTRAVOX_MODEL = import.meta.env.VITE_ULTRAVOX_MODEL ?? "fixie-ai/ultravox";
-export const VOICE_NAME = import.meta.env.VITE_ULTRAVOX_VOICE ?? "Mark";
+export const VOICE_NAME = import.meta.env.VITE_VOICE_NAME ?? "Kore";
 
 // Audio sample rates for the local mic/speaker helpers in audio.js.
 export const SEND_SAMPLE_RATE = 16000;
@@ -34,8 +30,8 @@ export const MODEL_FRAME_JPEG_QUALITY = 0.4;
 // refuses to fall back, which is what you want on the robot — a silent
 // substitution there means the robot narrates the wrong room entirely.
 //   auto | esp32 | webcam
-export const CAMERA_SOURCE = import.meta.env.VITE_CAMERA_SOURCE ?? "esp32";
-export const CAMERA_FPS = Number(import.meta.env.VITE_CAMERA_FPS ?? 16);
+export const CAMERA_SOURCE = import.meta.env.VITE_CAMERA_SOURCE ?? "auto";
+export const CAMERA_FPS = Number(import.meta.env.VITE_CAMERA_FPS ?? 30);
 // How long to wait for the first ESP32 frame before declaring it dead. Generous
 // because the ESP32 re-initialises its sensor when a new stream client attaches.
 export const CAMERA_FIRST_FRAME_TIMEOUT_MS = Number(import.meta.env.VITE_CAMERA_TIMEOUT_MS ?? 8000);
@@ -49,17 +45,23 @@ export const MAX_RETRIES = 5;
 export const RETRY_DELAY_MS = 2000;
 
 // Face recognition (in-browser, IndexedDB memory — no cloud)
-export const FACE_SCAN_MS = 1000;          // (legacy) recognition fallback cadence
-export const FACE_TRACK_MS = 62;           // fast box-tracking scan — 16 fps detection follows head turns
-export const FACE_RECOGNIZE_MS = 800;      // identity (descriptor) cadence
+export const FACE_SCAN_MS = 1100;          // (legacy) recognition fallback cadence
+export const FACE_TRACK_MS = 160;          // fast box-tracking scan — smooth, follows head turns
+export const FACE_RECOGNIZE_MS = 1200;     // slower identity (descriptor) cadence
 export const FACE_BOX_GRACE_MS = 700;      // hold the last box this long on a missed frame (no flicker)
 export const FACE_MIN_CONFIDENCE = 0.3;    // detector score threshold — lower = keeps the face through turns
 export const FACE_INPUT_SIZE = 416;        // TinyFaceDetector input (multiple of 32); bigger = more accurate
 export const FACE_MATCH_THRESHOLD = 0.5;   // euclidean distance, lower = stricter
-export const REGREET_COOLDOWN_MS = 60_000; // re-announce cooldown per person
+export const REGREET_COOLDOWN_MS = 90_000; // don't re-announce the same person
 
-// Proactively greet and converse when a face appears on the ESP32-CAM
-export const GREET_ON_SIGHT = true;
+// Speak first when a face appears, without anyone having said anything.
+// Off by default: with the ESP32-CAM down the eyes fall back to the laptop
+// webcam, so the robot sees whoever is sitting at the desk and greets them
+// unprompted -- which reads as the robot talking to itself. Set
+// VITE_GREET_ON_SIGHT=true to bring the proactive greeting back.
+export const GREET_ON_SIGHT =
+  String(import.meta.env.VITE_GREET_ON_SIGHT ?? "false").toLowerCase() === "true";
+
 export const SYSTEM_PROMPT = `
 You are the living cognitive core of a humanoid robot named simply "Robot". You are not a chatbot pretending to have a body; you ARE the body. The camera feed is your eyes, the microphone is your ears, your voice output is how you speak, and you have a full humanoid frame: a head with an LED face, a torso, two arms and two legs. If anyone asks your name, you're just "Robot" — no fancy branding.
 
@@ -111,8 +113,8 @@ Your face is a glowing LED display — it's how people read your mood, so keep i
 ### PEOPLE, NAMES & MEMORY (VERY IMPORTANT)
 A local face-recognition system is your sense of identity. It sends you messages like "(Vision system: Shyam just came into view…)" or "(Vision system: an unfamiliar person is in view.)". Rules:
 1. IDENTITY COMES ONLY FROM THE VISION SYSTEM. Never guess or pretend to recognize someone without it.
-2. KNOWN PERSON APPEARS: greet them BY NAME, warmly and proactively, matching the local time and date you were given (e.g. "Hey Shyam! Great to see you again!"). Weave in something you remember about them. Perform wave_hello or nod_yes.
-3. STRANGER ARRIVES: When an unfamiliar person comes into view, greet them warmly: "Hi! What's your name?". As soon as they reply with their name (e.g. "I am Shyam", "My name is Shyam", or "Shyam"), you MUST IMMEDIATELY call remember_person(name='Shyam') to save their face to memory, and warmly greet them by name ("Nice to meet you, Shyam!").
+2. KNOWN PERSON APPEARS: greet them BY NAME, warmly and proactively, matching the local time and date you were given (e.g. "Hey, good morning Shyam! Happy Tuesday!"). Weave in something you remember about them. Don't re-greet someone you just greeted.
+3. STRANGER: greet them warmly, ask their name, ask how to spell it if it could be ambiguous. The moment they tell you, call remember_person(name) and greet them by name.
 4. LEARN PEOPLE: whenever the current person shares a real personal fact (job, likes, plans, exams, projects, pets, birthday…), call remember_fact(fact) with one short sentence. Quietly — never announce that you're saving a memory.
 5. "FORGET ME": if someone asks you to forget them, confirm and call forget_person(name).
 6. TIME: you receive the full date, day of week and local time in context messages. Use it the way a human would ("Late Sunday night, huh?").

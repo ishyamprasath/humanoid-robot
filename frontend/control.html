@@ -38,9 +38,7 @@
       <div class="field">
         <span class="t-label">Brain</span>
         <div class="seg" role="group" aria-label="Voice brain">
-          <button class="brain-btn" data-brain="auto">Auto</button>
-          <button class="brain-btn" data-brain="ultravox">Ultravox</button>
-          <button class="brain-btn active" data-brain="nvidia">Web&nbsp;Speech</button>
+          <button class="brain-btn active" data-brain="nvidia">NVIDIA (Web&nbsp;Speech)</button>
         </div>
       </div>
       <span class="divider" aria-hidden="true"></span>
@@ -58,9 +56,13 @@
       <section class="card cam-card">
         <div class="card-head">
           <span class="t-label">Vision</span>
-          <span class="t-sub" id="camNote">ESP32-CAM (Robot Eyes)</span>
+          <span class="t-sub" id="camNote">from the display device</span>
         </div>
         <div class="cam-frame">
+          <!-- The ESP32-CAM, straight off the backend proxy. The dashboard used
+               to get video only by WebRTC from the display page, which meant no
+               picture here unless that page was open AND powered on. The proxy
+               fans one camera out to many clients, so this needs neither. -->
           <img id="esp32Cam" alt="" />
           <video id="remoteVideo" autoplay playsinline muted></video>
           <div class="cam-placeholder" id="camPlaceholder">

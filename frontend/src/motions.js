@@ -45,6 +45,7 @@ export const MOTIONS = [
   { id: "t_pose",         label: "T-Pose",         emoji: "✝️", cat: "posture", duration: 2500, desc: "Hold the calibration T-pose with both arms straight out." },
 
   // ---------------- Social & gestures ----------------
+  { id: "wave_hi",        label: "Wave Hi (Custom)",emoji: "👋", cat: "social", loop: true, desc: "Custom 3-motor wave matching the physical script." },
   { id: "wave_hello",     label: "Wave Hello",     emoji: "👋", cat: "social", duration: 2600, desc: "Raise the right arm and wave hello. Use when greeting someone." },
   { id: "wave_goodbye",   label: "Wave Goodbye",   emoji: "🫡", cat: "social", duration: 2600, desc: "A slower, higher wave for saying goodbye." },
   { id: "handshake",      label: "Handshake",      emoji: "🤝", cat: "social", duration: 3000, desc: "Extend the right hand forward and shake it up and down to greet someone properly." },
