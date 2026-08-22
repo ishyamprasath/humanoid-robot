@@ -872,14 +872,9 @@ async function bootCamera() {
 
   const faceOk = await faceEngine.init();
   if (faceOk) {
-    if (esp32CamMode) {
-      // Use snapshot canvas for face recognition with ESP32-CAM
-      const canvas = startEsp32FaceDetection();
-      faceEngine.start(canvas);
-    } else {
-      faceEngine.start(els.cameraFeed);
-    }
-    logAction("face engine ready — watching for faces");
+    const targetEl = (esp32CamMode ? document.getElementById("esp32CamFeed") : null) || els.cameraFeed;
+    faceEngine.start(targetEl);
+    logAction(esp32CamMode ? "face engine ready — watching ESP32-CAM stream" : "face engine ready — watching for faces");
     if (!state.powerOn) powerOn();
   }
 }
