@@ -434,6 +434,11 @@ function timeContext() {
 // left off deliberately: these messages exist precisely so the robot speaks
 // first (proactively greeting whoever just walked into frame).
 function sendContext(text) {
+  if (brainName === "nvidia" && state.powerOn) {
+    nvHistory.push({ role: "user", content: text });
+    if (!nvThinking) nvTurn(sessionGen);
+    return;
+  }
   try {
     session?.sendText?.(text);
   } catch (e) {
@@ -443,15 +448,27 @@ function sendContext(text) {
 
 async function handlePersonChange(who) {
   state.visitor = who;
-  if (who === null || !session) return;
+  if (who === null) return;
 
+  if (!state.powerOn) {
+    logAction("👤 face detected — waking up to converse...");
+    await powerOn();
+  }
+  if (!state.powerOn) return;
+
+  if (!GREET_ON_SIGHT) {
+    logAction(who === "unknown"
+      ? "unfamiliar face in view (greeting suppressed)"
+      : `recognized ${who} (greeting suppressed)`);
+    if (who !== "unknown") peopleStore.touch(who);
+    return;
+  }
   if (who === "unknown") {
     logAction("👤 unfamiliar face in view");
-    // Proactive stranger greeting: starts with a warm "Hey!" and asks for their name.
     sendContext(
-      `(Vision system: an unfamiliar person has come into view. ${timeContext()} ` +
-      "Greet them warmly and briefly starting with 'Hey!' or 'Hey there!', ask for their good name, " +
-      "and ask how to spell it if it is needed or unusual, then wait for their response. Do not call remember_person yet.)",
+      `(Vision system: a new person has arrived in front of your camera. ${timeContext()} ` +
+      "Greet them warmly: 'Hi! What's your name?', set expression to happy, perform wave_hello, " +
+      "and wait for them to introduce themselves. Do not call remember_person yet.)",
       true
     );
     return;
@@ -467,11 +484,11 @@ async function handlePersonChange(who) {
   const notes = person?.notes?.length
     ? ` What you remember about them: ${person.notes.join("; ")}.`
     : "";
-  // turnComplete: true -> the robot speaks FIRST (proactive greeting)
+  // The robot speaks FIRST (proactive greeting by name)
   sendContext(
-    `(Vision system: ${who} just came into view. ${timeContext()}${notes} ` +
-    "Greet them by name proactively starting with a warm 'Hey!', matching the time of day, " +
-    "and weave in a remembered detail if it feels natural.)",
+    `(Vision system: ${who} just came into view of your camera. ${timeContext()}${notes} ` +
+    `Greet them warmly and enthusiastically by name: 'Hi ${who}!', set expression to happy, ` +
+    "perform wave_hello or nod_yes, and converse with them.)",
     true
   );
 }
@@ -863,6 +880,7 @@ async function bootCamera() {
       faceEngine.start(els.cameraFeed);
     }
     logAction("face engine ready — watching for faces");
+    if (!state.powerOn) powerOn();
   }
 }
 
@@ -947,9 +965,7 @@ async function powerOn() {
   claimBrainLock();
   markActivity();
 
-  // Start each session with a clean slate of faces: this is a demo robot that
-  // is meant to meet people fresh, not accumulate strangers across restarts.
-  await peopleStore.clearAll();
+  // Refresh matcher from local IndexedDB memory (persist learned faces across sessions)
   await faceEngine.refreshMatcher();
 
   // Reuse an existing sessionId if present, so a page refresh keeps appending
@@ -1971,6 +1987,7 @@ async function nvTurn(gen) {
 
       const calls = data.tool_calls || [];
 
+      if (calls.length) {
         for (const c of calls) {
           const name = c.function?.name;
           let args = {};
@@ -2109,19 +2126,18 @@ async function runNvidiaMode(gen, reason = "") {
   nvActive = true;
   nvHistory = [{ role: "system", content: SYSTEM_PROMPT }];
 
-  setStatus("online", "NVIDIA brain");
-  setMedia(true, camStream ? "Browser voice + camera" : "Browser voice");
-  logAction(reason
-    ? `online — NVIDIA brain (${reason})`
-    : "online — NVIDIA brain (browser speech + tool calling)");
+  setStatus("online", "Chat Input + Voice Output");
+  setMedia(true, camStream ? "ESP32-CAM + Voice Output" : "Voice Output");
+  logAction("online — NVIDIA brain (Chat input + Voice output + ESP32 Vision)");
   relay.publish("brain", { brain: "nvidia" });
 
-  // Warm the voice cache now so the FIRST reply already has a natural voice.
+  // Warm the voice cache now so replies speak with a natural voice.
   refreshVoices();
   const v = pickVoice();
   logAction(v ? `voice: ${v.name}` : "voice: browser default (no named voices yet)");
 
-  startNvRecognition(gen);
+  // Mic recognition disabled — converse via Chat Input + Voice Output
+  // startNvRecognition(gen);
 }
 
 function teardownNvidia() {

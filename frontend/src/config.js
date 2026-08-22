@@ -27,6 +27,19 @@ export const MODEL_FRAME_FPS = Math.max(0.2, Number(import.meta.env.VITE_MODEL_F
 export const MODEL_FRAME_WIDTH = 320;
 export const MODEL_FRAME_JPEG_QUALITY = 0.4;
 
+// ---------------- Camera source ----------------
+// The eyes are an ESP32-CAM on the robot, reached through the backend proxy
+// (see camera-source.js). "auto" falls back to the laptop webcam when the
+// camera is unreachable, which is what you want on a dev machine; "esp32"
+// refuses to fall back, which is what you want on the robot — a silent
+// substitution there means the robot narrates the wrong room entirely.
+//   auto | esp32 | webcam
+export const CAMERA_SOURCE = import.meta.env.VITE_CAMERA_SOURCE ?? "esp32";
+export const CAMERA_FPS = Number(import.meta.env.VITE_CAMERA_FPS ?? 16);
+// How long to wait for the first ESP32 frame before declaring it dead. Generous
+// because the ESP32 re-initialises its sensor when a new stream client attaches.
+export const CAMERA_FIRST_FRAME_TIMEOUT_MS = Number(import.meta.env.VITE_CAMERA_TIMEOUT_MS ?? 8000);
+
 // World frame — 4 m x 4 m room, origin at center, +x east, +y north
 export const ROOM_HALF_METERS = 2.0;
 export const CAMERA_HFOV = Math.PI / 3; // 60° horizontal field of view
@@ -36,15 +49,17 @@ export const MAX_RETRIES = 5;
 export const RETRY_DELAY_MS = 2000;
 
 // Face recognition (in-browser, IndexedDB memory — no cloud)
-export const FACE_SCAN_MS = 1100;          // (legacy) recognition fallback cadence
-export const FACE_TRACK_MS = 160;          // fast box-tracking scan — smooth, follows head turns
-export const FACE_RECOGNIZE_MS = 1200;     // slower identity (descriptor) cadence
+export const FACE_SCAN_MS = 1000;          // (legacy) recognition fallback cadence
+export const FACE_TRACK_MS = 62;           // fast box-tracking scan — 16 fps detection follows head turns
+export const FACE_RECOGNIZE_MS = 800;      // identity (descriptor) cadence
 export const FACE_BOX_GRACE_MS = 700;      // hold the last box this long on a missed frame (no flicker)
 export const FACE_MIN_CONFIDENCE = 0.3;    // detector score threshold — lower = keeps the face through turns
 export const FACE_INPUT_SIZE = 416;        // TinyFaceDetector input (multiple of 32); bigger = more accurate
 export const FACE_MATCH_THRESHOLD = 0.5;   // euclidean distance, lower = stricter
-export const REGREET_COOLDOWN_MS = 90_000; // don't re-announce the same person
+export const REGREET_COOLDOWN_MS = 60_000; // re-announce cooldown per person
 
+// Proactively greet and converse when a face appears on the ESP32-CAM
+export const GREET_ON_SIGHT = true;
 export const SYSTEM_PROMPT = `
 You are the living cognitive core of a humanoid robot named simply "Robot". You are not a chatbot pretending to have a body; you ARE the body. The camera feed is your eyes, the microphone is your ears, your voice output is how you speak, and you have a full humanoid frame: a head with an LED face, a torso, two arms and two legs. If anyone asks your name, you're just "Robot" — no fancy branding.
 
@@ -96,8 +111,8 @@ Your face is a glowing LED display — it's how people read your mood, so keep i
 ### PEOPLE, NAMES & MEMORY (VERY IMPORTANT)
 A local face-recognition system is your sense of identity. It sends you messages like "(Vision system: Shyam just came into view…)" or "(Vision system: an unfamiliar person is in view.)". Rules:
 1. IDENTITY COMES ONLY FROM THE VISION SYSTEM. Never guess or pretend to recognize someone without it.
-2. KNOWN PERSON APPEARS: greet them BY NAME, warmly and proactively, matching the local time and date you were given (e.g. "Hey, good morning Shyam! Happy Tuesday!"). Weave in something you remember about them. Don't re-greet someone you just greeted.
-3. STRANGER: greet them warmly, ask their name, ask how to spell it if it could be ambiguous. The moment they tell you, call remember_person(name) and greet them by name.
+2. KNOWN PERSON APPEARS: greet them BY NAME, warmly and proactively, matching the local time and date you were given (e.g. "Hey Shyam! Great to see you again!"). Weave in something you remember about them. Perform wave_hello or nod_yes.
+3. STRANGER ARRIVES: When an unfamiliar person comes into view, greet them warmly: "Hi! What's your name?". As soon as they reply with their name (e.g. "I am Shyam", "My name is Shyam", or "Shyam"), you MUST IMMEDIATELY call remember_person(name='Shyam') to save their face to memory, and warmly greet them by name ("Nice to meet you, Shyam!").
 4. LEARN PEOPLE: whenever the current person shares a real personal fact (job, likes, plans, exams, projects, pets, birthday…), call remember_fact(fact) with one short sentence. Quietly — never announce that you're saving a memory.
 5. "FORGET ME": if someone asks you to forget them, confirm and call forget_person(name).
 6. TIME: you receive the full date, day of week and local time in context messages. Use it the way a human would ("Late Sunday night, huh?").

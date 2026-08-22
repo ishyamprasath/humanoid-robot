@@ -101,29 +101,32 @@ export class FaceEngine {
   // follows head turns. A single miss does NOT clear the box — we hold the
   // last one for FACE_BOX_GRACE_MS so slight turns don't make it vanish.
   async _scan() {
-    const video = this._video;
-    if (this._busy || !video || !video.videoWidth) return;
+    const el = this._video;
+    if (this._busy || !el) return;
+    const vw = el.videoWidth || el.naturalWidth || el.width || 0;
+    const vh = el.videoHeight || el.naturalHeight || el.height || 0;
+    if (!vw || !vh) return;
 
     this._busy = true;
     try {
-      const det = await faceapi.detectSingleFace(video, this._detectorOptions);
+      const det = await faceapi.detectSingleFace(el, this._detectorOptions);
       const now = performance.now();
 
       if (det) {
         this._lastSeen = now;
         const b = det.box;
         this.onFaceBox({
-          x: b.x / video.videoWidth,
-          y: b.y / video.videoHeight,
-          w: b.width / video.videoWidth,
-          h: b.height / video.videoHeight,
+          x: b.x / vw,
+          y: b.y / vh,
+          w: b.width / vw,
+          h: b.height / vh,
           label: this._label,
         });
         // Identity is expensive (landmarks + 128-d descriptor) — run it on a
         // slower cadence, off the fast box loop.
         if (now - this._lastRecognizeTime > FACE_RECOGNIZE_MS) {
           this._lastRecognizeTime = now;
-          this._recognize(video);   // fire-and-forget, self-guarded
+          this._recognize(el);   // fire-and-forget, self-guarded
         }
       } else if (now - this._lastSeen > FACE_BOX_GRACE_MS) {
         this._label = "unknown";
@@ -139,12 +142,14 @@ export class FaceEngine {
   }
 
   // Slow path: who is this? Runs the full landmark+descriptor pipeline.
-  async _recognize(video) {
-    if (this._recognizing || !video || !video.videoWidth) return;
+  async _recognize(el) {
+    if (this._recognizing || !el) return;
+    const vw = el.videoWidth || el.naturalWidth || el.width || 0;
+    if (!vw) return;
     this._recognizing = true;
     try {
       const det = await faceapi
-        .detectSingleFace(video, this._detectorOptions)
+        .detectSingleFace(el, this._detectorOptions)
         .withFaceLandmarks()
         .withFaceDescriptor();
       if (!det) return;

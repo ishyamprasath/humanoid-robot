@@ -1,10 +1,6 @@
 // ============================================================
-// Control dashboard.
-//
-// A thin remote for the display device: it publishes intents on the relay and
-// mirrors what comes back. It holds no brain, no session and no API key — the
-// display device owns the conversation, which is why power/mute/text all
-// round-trip rather than acting locally.
+// Robot Control Dashboard
+// Conversational core + 16 FPS Face Recognition + Motion Twin Remote
 // ============================================================
 
 import { relay } from './relay.js';
@@ -12,6 +8,8 @@ import { MOTIONS, MOTION_BY_ID, MOTION_CATEGORIES } from './motions.js';
 import { EXPRESSIONS } from './face-renderer.js';
 import { SYSTEM_PROMPT } from './config.js';
 import { buildTools } from './tools.js';
+import { FaceEngine } from './faces.js';
+import { PeopleStore } from './people-store.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -43,21 +41,27 @@ const els = {
     camToggleBtn: $('camToggleBtn'),
     recenterBtn: $('recenterBtn'),
     remoteVideo: $('remoteVideo'),
+    esp32Cam: $('esp32Cam'),
     camFrame: document.querySelector('.cam-frame'),
+    camNote: $('camNote'),
     modeNote: $('modeNote'),
 };
 
-let isPowerOn = false;
+let isPowerOn = true;
 let isMuted = false;
+let logN = 0;
+let taskN = 0;
 
 /** Replace a container's contents, dropping any .empty placeholder. */
 function clearEmpty(el) {
+    if (!el) return;
     const ph = el.querySelector('.empty');
     if (ph) ph.remove();
 }
 
 /** Keep a scroll container pinned to the bottom only if it already was. */
 function appendPinned(el, node, max = 400) {
+    if (!el || !node) return;
     const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
     clearEmpty(el);
     el.appendChild(node);
@@ -65,8 +69,31 @@ function appendPinned(el, node, max = 400) {
     if (atBottom) el.scrollTop = el.scrollHeight;
 }
 
+function logLine(text) {
+    const div = document.createElement('div');
+    div.className = 'line';
+    if (/fail|error|unavailable|unreachable|gave up/i.test(text)) div.classList.add('is-error');
+    else if (/^body →|motion|wave/i.test(text)) div.classList.add('is-motion');
+    else if (/^expression →|face|👤|🧠/i.test(text)) div.classList.add('is-face');
+
+    const ts = document.createElement('span');
+    ts.className = 'ts';
+    ts.textContent = new Date().toLocaleTimeString([], { hour12: false });
+    const msg = document.createElement('span');
+    msg.className = 'msg';
+    msg.textContent = text;
+    div.append(ts, msg);
+    return div;
+}
+
+function appendLog(text) {
+    const node = logLine(text);
+    appendPinned(els.actionLog, node);
+    if (els.logCount) els.logCount.textContent = ++logN;
+}
+
 // ---------------- Face display mode ----------------
-els.modeBtns.forEach((btn) => {
+els.modeBtns?.forEach((btn) => {
     btn.addEventListener('click', () => {
         els.modeBtns.forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
@@ -75,12 +102,10 @@ els.modeBtns.forEach((btn) => {
 });
 
 // ---------------- Motion library ----------------
-// The complete catalogue lives here, because this is the single control surface:
-// /robot and /sim are pure views with no buttons at all.
 const motionTiles = new Map();
 for (const cat of MOTION_CATEGORIES) {
     const inCat = MOTIONS.filter((m) => m.cat === cat.id);
-    if (!inCat.length) continue;
+    if (!inCat.length || !els.motionLibrary) continue;
 
     const label = document.createElement('div');
     label.className = 'cat-label';
@@ -106,14 +131,17 @@ for (const cat of MOTION_CATEGORIES) {
             l.textContent = '∞';
             b.appendChild(l);
         }
-        b.addEventListener('click', () => relay.publish('test_motion', { motion: m.id }));
+        b.addEventListener('click', () => {
+            relay.publish('test_motion', { motion: m.id });
+            appendLog(`body → ${m.id}`);
+        });
         grid.appendChild(b);
         motionTiles.set(m.id, b);
     }
     els.motionLibrary.appendChild(grid);
 }
 
-els.motionSearch.addEventListener('input', (ev) => {
+els.motionSearch?.addEventListener('input', (ev) => {
     const q = ev.target.value.trim().toLowerCase();
     for (const [id, btn] of motionTiles) {
         const m = MOTION_BY_ID[id];
@@ -121,7 +149,6 @@ els.motionSearch.addEventListener('input', (ev) => {
             m.label.toLowerCase().includes(q) || m.desc.toLowerCase().includes(q);
         btn.style.display = hit ? '' : 'none';
     }
-    // Hide a category heading once everything under it is filtered out.
     for (const cat of MOTION_CATEGORIES) {
         const grid = els.motionLibrary.querySelector(`.motion-grid[data-cat="${cat.id}"]`);
         const label = els.motionLibrary.querySelector(`.cat-label[data-cat="${cat.id}"]`);
@@ -132,27 +159,30 @@ els.motionSearch.addEventListener('input', (ev) => {
     }
 });
 
-els.stopMotionBtn.addEventListener('click', () => {
+els.stopMotionBtn?.addEventListener('click', () => {
     relay.publish('test_motion', { motion: 'stand' });
+    appendLog('body → stand');
 });
 
 relay.on('motion', (payload) => {
-    if (!payload?.motion) return;
+    if (!payload?.motion || !els.nowMotion) return;
     const m = MOTION_BY_ID[payload.motion];
     els.nowMotion.textContent = m ? `${m.emoji} ${m.label}` : payload.motion;
     for (const [id, btn] of motionTiles) btn.classList.toggle('active', id === payload.motion);
 });
 
 // ---------------- Expression ----------------
-// Normally automatic (see sentiment.js); these are a manual override that goes
-// through the display device so both faces and the log stay in step.
 const exprTiles = new Map();
 for (const e of EXPRESSIONS) {
+    if (!els.exprRow) break;
     const b = document.createElement('button');
     b.className = 'e-btn';
     b.type = 'button';
     b.textContent = e;
-    b.addEventListener('click', () => relay.publish('set_expression', { emotion: e }));
+    b.addEventListener('click', () => {
+        relay.publish('set_expression', { emotion: e });
+        appendLog(`expression → ${e}`);
+    });
     els.exprRow.appendChild(b);
     exprTiles.set(e, b);
 }
@@ -162,7 +192,7 @@ relay.on('expression', (payload) => {
 });
 
 // ---------------- Simulation view ----------------
-els.camBtns.forEach((btn) => {
+els.camBtns?.forEach((btn) => {
     btn.addEventListener('click', () => {
         els.camBtns.forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
@@ -171,129 +201,27 @@ els.camBtns.forEach((btn) => {
 });
 
 let follow = true;
-els.followBtn.addEventListener('click', () => {
+els.followBtn?.addEventListener('click', () => {
     follow = !follow;
     els.followBtn.setAttribute('aria-pressed', String(follow));
     relay.publish('sim_follow', { on: follow });
 });
 
 let gridOn = true;
-els.gridBtn.addEventListener('click', () => {
+els.gridBtn?.addEventListener('click', () => {
     gridOn = !gridOn;
     els.gridBtn.setAttribute('aria-pressed', String(gridOn));
     relay.publish('sim_grid', { on: gridOn });
 });
 
-els.recenterBtn.addEventListener('click', () => relay.publish('sim_recenter', {}));
+els.recenterBtn?.addEventListener('click', () => relay.publish('sim_recenter', {}));
 
 let camOn = false;
-els.camToggleBtn.addEventListener('click', () => {
+els.camToggleBtn?.addEventListener('click', () => {
     camOn = !camOn;
     els.camToggleBtn.setAttribute('aria-pressed', String(camOn));
     relay.publish('show_camera', { on: camOn });
 });
-
-// ---------------- Voice brain selection ----------------
-// "auto" tries Ultravox and falls back to Web Speech when the subscription is
-// out of calls. The explicit buttons exist because that failure happens
-// mid-demo, and editing .env + restarting is not an option at that moment.
-els.brainBtns.forEach((btn) => {
-    btn.addEventListener('click', () => {
-        els.brainBtns.forEach((b) => b.classList.remove('active'));
-        btn.classList.add('active');
-        const brain = btn.dataset.brain;
-        relay.publish('set_brain', { brain: brain === 'auto' ? null : brain });
-    });
-});
-
-const BRAIN_LABEL = {
-    ultravox: 'Ultravox realtime',
-    nvidia: 'Web Speech + NVIDIA',
-    none: 'no brain',
-};
-relay.on('brain', (payload) => {
-    const b = payload?.brain || 'none';
-    els.brainText.textContent = BRAIN_LABEL[b] || b;
-    els.brainPill.dataset.state =
-        b === 'none' ? 'offline' : b === 'ultravox' ? 'online' : 'speaking';
-});
-
-// Show the server's policy before anything is powered on, so a missing key is
-// ---------------- ESP32-CAM IP Configuration ----------------
-const camIpInput = $('camIpInput');
-const camIpBtn = $('camIpBtn');
-
-function connectEsp32Cam(rawIp) {
-    if (!rawIp) return;
-    let url = rawIp.trim();
-    if (!url.startsWith('http://') && !url.startsWith('https://')) {
-        url = 'http://' + url;
-    }
-
-    localStorage.setItem('esp32_cam_url', url);
-    if (camIpInput) camIpInput.value = url.replace(/^https?:\/\//, '');
-
-    let espFrame = document.getElementById('controlEsp32Frame');
-    if (!espFrame) {
-        espFrame = document.createElement('iframe');
-        espFrame.id = 'controlEsp32Frame';
-        espFrame.style.cssText = 'width:100%;height:100%;border:0;position:absolute;top:0;left:0;border-radius:inherit;z-index:2;background:#000;';
-        if (els.camFrame) {
-            els.camFrame.appendChild(espFrame);
-            els.camFrame.classList.add('live');
-        }
-    }
-    if (els.remoteVideo) els.remoteVideo.style.display = 'none';
-    espFrame.src = url;
-
-    // Notify backend
-    fetch('/api/camera/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url })
-    }).catch(() => {});
-
-    // Notify relay for robot/face views
-    relay.publish('set_cam_ip', { url });
-
-    if (camIpBtn) {
-        camIpBtn.textContent = 'Connected ✓';
-        setTimeout(() => { if (camIpBtn) camIpBtn.textContent = 'Connect'; }, 2000);
-    }
-}
-
-if (camIpBtn && camIpInput) {
-    camIpBtn.addEventListener('click', () => {
-        const val = camIpInput.value.trim();
-        if (val) connectEsp32Cam(val);
-    });
-    camIpInput.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') {
-            e.preventDefault();
-            const val = camIpInput.value.trim();
-            if (val) connectEsp32Cam(val);
-        }
-    });
-}
-
-// Show the server's policy before anything is powered on, so a missing key is
-// visible up front rather than as a failed call.
-(async () => {
-    try {
-        const res = await fetch('/api/mode');
-        if (!res.ok) return;
-        const m = await res.json();
-        const notes = [];
-        if (!m.ultravox_configured) notes.push('no ultravox key');
-        if (!m.nvidia_configured) notes.push('no nvidia key');
-
-        const savedUrl = localStorage.getItem('esp32_cam_url');
-        const activeUrl = savedUrl || m.esp32_cam_url || (m.esp32_cam_configured ? 'http://192.168.137.160' : '');
-        if (activeUrl) {
-            connectEsp32Cam(activeUrl);
-        }
-    } catch (e) { /* dashboard still works without it */ }
-})();
 
 // ---------------- WebSpeech TTS ----------------
 let voiceCache = [];
@@ -324,7 +252,7 @@ function pickVoice() {
 }
 
 function controlSpeak(text) {
-    if (isMuted) return Promise.resolve();
+    if (isMuted || !window.speechSynthesis) return Promise.resolve();
     return new Promise((resolve) => {
         const clean = String(text || '')
             .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
@@ -378,82 +306,40 @@ let controlHistory = [{ role: "system", content: SYSTEM_PROMPT }];
 
 function setPowerState(on) {
     isPowerOn = on;
-    els.statusPill.dataset.state = isPowerOn ? 'online' : 'offline';
-    els.statusText.textContent = isPowerOn ? 'Online' : 'Offline';
-    els.brainPill.dataset.state = isPowerOn ? 'online' : 'offline';
-    els.brainText.textContent = isPowerOn ? 'Web Speech + NVIDIA' : 'no brain';
-    els.powerBtn.textContent = isPowerOn ? 'Power off' : 'Power on';
-    els.powerBtn.classList.toggle('danger', isPowerOn);
-    els.powerBtn.classList.toggle('primary', !isPowerOn);
-
-    const logNode = logLine(isPowerOn ? 'System online — NVIDIA brain active' : 'System offline');
-    appendPinned(els.actionLog, logNode);
-    els.logCount.textContent = ++logN;
-
+    if (els.statusPill) els.statusPill.dataset.state = isPowerOn ? 'online' : 'offline';
+    if (els.statusText) els.statusText.textContent = isPowerOn ? 'Online' : 'Offline';
+    if (els.brainPill) els.brainPill.dataset.state = isPowerOn ? 'online' : 'offline';
+    if (els.brainText) els.brainText.textContent = isPowerOn ? 'Chat + Voice Output' : 'no brain';
+    if (els.powerBtn) {
+        els.powerBtn.textContent = isPowerOn ? 'Power off' : 'Power on';
+        els.powerBtn.classList.toggle('danger', isPowerOn);
+        els.powerBtn.classList.toggle('primary', !isPowerOn);
+    }
     relay.publish('power', { on: isPowerOn });
     relay.publish('status', { state: isPowerOn ? 'online' : 'offline' });
-    relay.publish('brain', { brain: isPowerOn ? 'nvidia' : 'none' });
 }
 
-// ---------------- Power / mute / text ----------------
-els.powerBtn.addEventListener('click', () => {
+// ---------------- Power & Mute ----------------
+els.powerBtn?.addEventListener('click', () => {
     setPowerState(!isPowerOn);
 });
 
-els.muteBtn.addEventListener('click', () => {
+els.muteBtn?.addEventListener('click', () => {
     isMuted = !isMuted;
-    els.muteBtn.textContent = isMuted ? 'Unmute mic' : 'Mute mic';
+    els.muteBtn.textContent = isMuted ? 'Unmute voice' : 'Mute voice';
     els.muteBtn.classList.toggle('active', isMuted);
     relay.publish('mute', { muted: isMuted });
+    appendLog(`voice output ${isMuted ? 'muted' : 'unmuted'}`);
 });
 
-async function handleControlTextSubmit(text) {
-    if (!text || !text.trim()) return;
-    const utterance = text.trim();
-
-    if (!isPowerOn) {
-        setPowerState(true);
-    }
-
-    relay.publish('text', { text: utterance });
-}
-
-els.composer.addEventListener('submit', (e) => {
-    e.preventDefault();
-    const text = els.textInput.value.trim();
-    if (!text) return;
-    els.textInput.value = '';
-    handleControlTextSubmit(text);
-});
-
-els.clearConvoBtn.addEventListener('click', () => {
-    els.transcript.innerHTML = '<div class="empty">Cleared.</div>';
-    controlHistory = [{ role: "system", content: SYSTEM_PROMPT }];
-    userTurn = null;
-    botTurn = null;
-    lastRole = null;
-    lastText = null;
-});
-
-// ---------------- Status ----------------
-relay.on('status', (payload) => {
-    els.statusPill.dataset.state = payload.state;
-    els.statusText.textContent =
-        payload.state === 'online' ? 'Online' :
-        payload.state === 'connecting' ? 'Connecting…' :
-        payload.state === 'error' ? (payload.detail || 'Error') : 'Offline';
-
-    isPowerOn = payload.state === 'online' || payload.state === 'connecting';
-    els.powerBtn.textContent = isPowerOn ? 'Power off' : 'Power on';
-    els.powerBtn.classList.toggle('danger', isPowerOn);
-    els.powerBtn.classList.toggle('primary', !isPowerOn);
-});
-
-// ---------------- Conversation ----------------
+// ---------------- Conversation Turns UI ----------------
 let userTurn = null;
 let botTurn = null;
+let lastRole = null;
+let lastText = null;
 
 function makeTurn(role) {
+    if (!els.transcript) return document.createElement('div');
     const wrap = document.createElement('div');
     wrap.className = `turn ${role}`;
     const who = document.createElement('div');
@@ -466,111 +352,267 @@ function makeTurn(role) {
     return bubble;
 }
 
-let lastRole = null;
-let lastText = null;
-
-relay.on('transcript', (payload) => {
-    const role = payload.role === 'user' ? 'user' : 'bot';
-    const text = payload.text ?? '';
-
-    // Idempotent by design. The same line can arrive more than once — a revised
-    // Ultravox transcript, a relay loopback, a re-publish — and the old
-    // alternation logic turned every repeat into a duplicate bubble.
-    if (role === lastRole && text === lastText) return;
-
-    // A new bubble only when the speaker changes or the sender says so;
-    // otherwise the existing bubble is updated in place as the text firms up.
-    const speakerChanged = role !== lastRole;
-    if (speakerChanged || payload.isNew) {
-        if (role === 'user') userTurn = makeTurn('user');
-        else botTurn = makeTurn('bot');
-    }
-    if (role === 'user' && !userTurn) userTurn = makeTurn('user');
-    if (role === 'bot' && !botTurn) botTurn = makeTurn('bot');
-
-    const target = role === 'user' ? userTurn : botTurn;
-    if (target) target.textContent = text;
-
-    lastRole = role;
-    lastText = text;
-    els.transcript.scrollTop = els.transcript.scrollHeight;
+els.clearConvoBtn?.addEventListener('click', () => {
+    if (els.transcript) els.transcript.innerHTML = '<div class="empty">Cleared.</div>';
+    controlHistory = [{ role: "system", content: SYSTEM_PROMPT }];
+    userTurn = null;
+    botTurn = null;
+    lastRole = null;
+    lastText = null;
 });
 
-// ---------------- Activity + tasks ----------------
-let logN = 0;
-let taskN = 0;
+// ---------------- Conversational Intelligence Engine ----------------
+async function handleControlChat(text) {
+    if (!text || !text.trim()) return;
+    const utterance = text.trim();
 
-function logLine(text) {
-    const div = document.createElement('div');
-    div.className = 'line';
-    // Colour-code the three things worth spotting at a glance.
-    if (/fail|error|unavailable|unreachable|gave up/i.test(text)) div.classList.add('is-error');
-    else if (/^body →|motion/i.test(text)) div.classList.add('is-motion');
-    else if (/^expression →/i.test(text)) div.classList.add('is-face');
+    if (!isPowerOn) setPowerState(true);
 
-    const ts = document.createElement('span');
-    ts.className = 'ts';
-    ts.textContent = new Date().toLocaleTimeString([], { hour12: false });
-    const msg = document.createElement('span');
-    msg.className = 'msg';
-    msg.textContent = text;
-    div.append(ts, msg);
-    return div;
-}
+    const userBubble = makeTurn('user');
+    userBubble.textContent = utterance;
+    userTurn = userBubble;
+    lastRole = 'user';
+    lastText = utterance;
 
-relay.on('log', (payload) => {
-    const node = logLine(payload.text);
-    if (payload.kind === 'task') {
-        appendPinned(els.taskList, node);
-        els.taskCount.textContent = ++taskN;
-    } else {
-        appendPinned(els.actionLog, node);
-        els.logCount.textContent = ++logN;
+    const botBubble = makeTurn('bot');
+    botBubble.textContent = 'Thinking…';
+    botTurn = botBubble;
+    lastRole = 'bot';
+    lastText = 'Thinking…';
+
+    controlHistory.push({ role: 'user', content: utterance });
+    if (controlHistory.length > 25) {
+        controlHistory = [controlHistory[0], ...controlHistory.slice(-24)];
     }
-});
-
-relay.connect();
-
-// ---------------- WebRTC camera receiver ----------------
-let rtcPeerConnection = null;
-
-relay.on('open', () => relay.publish('webrtc_request', {}));
-
-relay.on('webrtc_offer', async (payload) => {
-    if (!payload.offer) return;
-    if (rtcPeerConnection) rtcPeerConnection.close();
-
-    rtcPeerConnection = new RTCPeerConnection({
-        iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
-    });
-
-    rtcPeerConnection.onicecandidate = (e) => {
-        if (e.candidate) relay.publish('webrtc_ice_control', { candidate: e.candidate });
-    };
-
-    rtcPeerConnection.ontrack = (e) => {
-        if (els.remoteVideo && e.streams && e.streams[0]) {
-            els.remoteVideo.srcObject = e.streams[0];
-            els.camFrame?.classList.add('live');
-        }
-    };
 
     try {
-        await rtcPeerConnection.setRemoteDescription(new RTCSessionDescription(payload.offer));
-        const answer = await rtcPeerConnection.createAnswer();
-        await rtcPeerConnection.setLocalDescription(answer);
-        relay.publish('webrtc_answer', { answer });
+        const res = await fetch('/api/chat', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                messages: controlHistory,
+                tools: getNvidiaTools(),
+                temperature: 0.3,
+            }),
+        });
+
+        if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            botBubble.textContent = `(Error: ${err.error || res.statusText})`;
+            return;
+        }
+
+        const data = await res.json();
+        const calls = data.tool_calls || [];
+
+        if (calls.length) {
+            controlHistory.push({
+                role: 'assistant',
+                content: data.text || '',
+                tool_calls: calls,
+            });
+
+            for (const c of calls) {
+                const name = c.function?.name;
+                let args = {};
+                try { args = JSON.parse(c.function?.arguments || '{}'); } catch (e) { args = {}; }
+
+                let result = { status: 'ok' };
+                if (name === 'remember_person') {
+                    const personName = String(args.name || '').trim();
+                    if (personName) {
+                        const desc = faceEngine.captureDescriptor();
+                        if (desc) {
+                            await peopleStore.savePerson(personName, desc);
+                            await faceEngine.refreshMatcher();
+                            lastGreeted.set(personName, Date.now());
+                            appendLog(`🧠 remembered person: ${personName}`);
+                            result = { status: 'success', remembered: personName };
+                        } else {
+                            result = { status: 'error', reason: 'no face clearly visible right now' };
+                        }
+                    }
+                } else if (name === 'perform_motion' && args.motion) {
+                    relay.publish('motion', { motion: args.motion });
+                    appendLog(`body → ${args.motion}`);
+                    result = { status: 'success', motion: args.motion };
+                } else if (name === 'set_expression' && (args.emotion || args.expression)) {
+                    const emo = args.emotion || args.expression;
+                    relay.publish('expression', { emotion: emo });
+                    appendLog(`expression → ${emo}`);
+                    result = { status: 'success', emotion: emo };
+                }
+
+                controlHistory.push({
+                    role: 'tool',
+                    tool_call_id: c.id,
+                    content: JSON.stringify(result),
+                });
+            }
+
+            // Follow-up completion turn
+            const followRes = await fetch('/api/chat', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    messages: controlHistory,
+                    temperature: 0.3,
+                }),
+            });
+            if (followRes.ok) {
+                const followData = await followRes.json();
+                const reply = followData.text || '';
+                if (reply) {
+                    botBubble.textContent = reply;
+                    lastText = reply;
+                    controlHistory.push({ role: 'assistant', content: reply });
+                    await controlSpeak(reply);
+                }
+            }
+            return;
+        }
+
+        const reply = data.text || '(No text response)';
+        botBubble.textContent = reply;
+        lastText = reply;
+        controlHistory.push({ role: 'assistant', content: reply });
+        await controlSpeak(reply);
+
     } catch (e) {
-        console.error('WebRTC offer handling error:', e);
+        botBubble.textContent = `(Connection error: ${e.message})`;
     }
+}
+
+els.composer?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const text = els.textInput.value.trim();
+    if (!text) return;
+    els.textInput.value = '';
+    handleControlChat(text);
 });
 
-relay.on('webrtc_ice_face', async (payload) => {
-    if (rtcPeerConnection && payload.candidate) {
-        try {
-            await rtcPeerConnection.addIceCandidate(new RTCIceCandidate(payload.candidate));
-        } catch (e) {
-            console.error('WebRTC ice error:', e);
-        }
-    }
+// ---------------- 16 FPS Face Recognition Engine ----------------
+const peopleStore = new PeopleStore();
+const lastGreeted = new Map();
+let currentVisitor = null;
+
+const faceEngine = new FaceEngine({
+    store: peopleStore,
+    onLog: (text) => appendLog(text),
+    onFaceBox: (box) => {
+        // Active tracking box
+    },
+    onPersonChange: (who) => {
+        handleFaceChange(who);
+    },
 });
+
+async function handleFaceChange(who) {
+    currentVisitor = who;
+    if (who === null) return;
+
+    if (!isPowerOn) setPowerState(true);
+
+    if (who === 'unknown') {
+        appendLog('👤 unfamiliar face detected in view');
+        const greetingText = "Hi! What's your name?";
+        relay.publish('motion', { motion: 'wave_hello' });
+        relay.publish('expression', { emotion: 'happy' });
+
+        const turn = makeTurn('bot');
+        turn.textContent = greetingText;
+        lastRole = 'bot';
+        lastText = greetingText;
+        controlHistory.push({ role: 'assistant', content: greetingText });
+
+        await controlSpeak(greetingText);
+        return;
+    }
+
+    appendLog(`👤 recognized ${who}`);
+    peopleStore.touch(who);
+
+    const now = Date.now();
+    if (now - (lastGreeted.get(who) || 0) < 60000) return;
+    lastGreeted.set(who, now);
+
+    const person = (await peopleStore.loadAll()).find((p) => p.name === who);
+    const detail = person?.notes?.length ? ` ${person.notes.join('; ')}` : '';
+    const greet = `Hi ${who}! Great to see you again!${detail}`;
+
+    relay.publish('motion', { motion: 'wave_hello' });
+    relay.publish('expression', { emotion: 'happy' });
+
+    const turn = makeTurn('bot');
+    turn.textContent = greet;
+    lastRole = 'bot';
+    lastText = greet;
+    controlHistory.push({ role: 'assistant', content: greet });
+
+    await controlSpeak(greet);
+}
+
+// ---------------- ESP32-CAM Ingest & Face Engine Boot ----------------
+const ESP32_STREAM_URL = '/api/camera/stream';
+let esp32Retry = null;
+
+function showEsp32(on) {
+    els.camFrame?.classList.toggle('esp32', on);
+    els.camFrame?.classList.toggle('live', on);
+    if (els.camNote) {
+        els.camNote.textContent = on ? 'ESP32-CAM live' : 'ESP32-CAM disconnected';
+    }
+}
+
+function startEsp32Cam() {
+    const img = els.esp32Cam;
+    if (!img) return;
+
+    if (els.camNote) els.camNote.textContent = 'ESP32-CAM connecting...';
+    img.src = `${ESP32_STREAM_URL}?r=${Date.now()}`;
+
+    img.onload = async () => {
+        clearTimeout(esp32Retry);
+        showEsp32(true);
+        if (!faceEngine.ready) {
+            appendLog('ESP32 stream connected — initializing 16 FPS Face Recognition…');
+            const ok = await faceEngine.init();
+            if (ok) {
+                faceEngine.start(img);
+                appendLog('face engine ready — 16 fps detection active on ESP32-CAM');
+            }
+        }
+    };
+
+    img.onerror = () => {
+        showEsp32(false);
+        clearTimeout(esp32Retry);
+        esp32Retry = setTimeout(startEsp32Cam, 4000);
+    };
+}
+
+(async () => {
+    try {
+        const res = await fetch('/api/camera/config');
+        if (!res.ok) return;
+        const cfg = await res.json();
+        if (cfg.configured) {
+            startEsp32Cam();
+        }
+    } catch (e) {}
+})();
+
+// Mode indicator
+(async () => {
+    try {
+        const res = await fetch('/api/mode');
+        if (!res.ok) return;
+        const m = await res.json();
+        if (els.modeNote) {
+            els.modeNote.textContent = `brain policy ${m.mode} · ${m.nvidia_model}`;
+        }
+    } catch (e) {}
+})();
+
+relay.connect();
+setPowerState(true);

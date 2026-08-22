@@ -96,8 +96,14 @@ ULTRAVOX_IDLE_HANGUP = int(ENV_VARS.get("ULTRAVOX_IDLE_HANGUP") or 45)
 MINT_MIN_INTERVAL = 6.0
 _mint_state = {"last": 0.0, "count": 0}
 
-# ESP32-CAM MJPEG stream URL (e.g. http://192.168.1.100:81/stream)
-ESP32_CAM_URL = (ENV_VARS.get("ESP32_CAM_URL") or os.environ.get("ESP32_CAM_URL") or "").strip()
+# ESP32-CAM MJPEG stream URL
+ESP32_CAM_HOST = (ENV_VARS.get("ESP32_CAM_HOST") or os.environ.get("ESP32_CAM_HOST") or "").strip()
+ESP32_CAM_STREAM_URL = (ENV_VARS.get("ESP32_CAM_STREAM_URL") or os.environ.get("ESP32_CAM_STREAM_URL") or "").strip()
+ESP32_CAM_URL = (
+    ENV_VARS.get("ESP32_CAM_URL")
+    or ESP32_CAM_STREAM_URL
+    or (f"http://{ESP32_CAM_HOST}/stream" if ESP32_CAM_HOST and not ESP32_CAM_HOST.startswith("http") else f"{ESP32_CAM_HOST}/stream" if ESP32_CAM_HOST else "")
+).strip()
 
 print(f"[Robot] Unified Robot Backend starting up — mode={ROBOT_MODE}")
 if ESP32_CAM_URL:
@@ -534,6 +540,16 @@ async def camera_snapshot():
     except Exception as e:
         print(f"[ESP32-CAM] snapshot error: {e}")
         return JSONResponse(status_code=502, content={"error": str(e)})
+
+
+@app.get("/api/camera/config")
+async def get_camera_config():
+    return {
+        "configured": bool(ESP32_CAM_URL or ESP32_CAM_HOST),
+        "host": ESP32_CAM_HOST or ESP32_CAM_URL,
+        "esp32_cam_url": ESP32_CAM_URL,
+        "streamUrl": ESP32_CAM_URL,
+    }
 
 
 @app.post("/api/camera/config")
