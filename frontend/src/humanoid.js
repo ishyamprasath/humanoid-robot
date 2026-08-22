@@ -813,6 +813,20 @@ const MOTION_FN = {
   },
 
   // ---------------- Social ----------------
+  wave_hi: (p, ctx) => {
+    const t = ctx.elapsed;
+    // Exactly matches the Python script logic
+    const raise_progress = Math.min(t, 1.0);
+    p.shoRX = 0.0;
+    p.shoRZ = 1.57 * raise_progress;
+    
+    if (t > 0.5) {
+      p.elbR = 1.5 + Math.sin(t * 5.0) * 1.0;
+    } else {
+      p.elbR = 0.0;
+    }
+  },
+
   wave_hello: (p, ctx) => {
     const up = smooth(seg(ctx.t, 0.0, 0.3)) * (1 - smooth(seg(ctx.t, 0.82, 1.0)));
     p.shoRX = 0.35 * up;

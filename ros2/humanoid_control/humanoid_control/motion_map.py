@@ -34,7 +34,7 @@ NONE = "none"
 ARM_COMMANDS = {
     "wave_hello", "wave_goodbye", "handshake", "high_five", "salute",
     "point_forward", "thumbs_up", "clap", "reach_forward", "pick_up",
-    "place_down", "offer_hand", "t_pose", "home", "stop",
+    "place_down", "offer_hand", "t_pose", "home", "stop", "wave_hi",
 }
 LEG_POSES = {
     "stand", "home", "squat", "crouch", "sit_down", "stand_up", "kick",
@@ -161,6 +161,7 @@ MOTION_PLANS = {
     "t_pose":          _arms("t_pose", "t_pose", hold=2.5, legs="stand"),
 
     # ---- social -----------------------------------------------------------
+    "wave_hi":         _arms(right="wave_hi", hold=2.8),
     "wave_hello":      _arms(right="wave_hello", hold=2.8),
     "wave_goodbye":    _arms(right="wave_goodbye", hold=3.0),
     "handshake":       _arms(right="handshake", hold=3.4),
